@@ -1,4 +1,5 @@
 import org.jetbrains.kotlin.gradle.tasks.Kotlin2JsCompile
+import org.jetbrains.kotlin.gradle.tasks.KotlinCompilationTask
 import org.jetbrains.kotlin.gradle.tasks.KotlinNativeCompile
 
 plugins {
@@ -18,7 +19,7 @@ allprojects {
 
             // Same ktlint and header as Quartz and Amethyst, so a file moved
             // between the repos formats identically on every side.
-            ktlint("1.7.1")
+            ktlint("1.8.0")
             licenseHeaderFile(
                 rootProject.file("spotless/copyright.kt"),
                 "@file:|package|import|class|object|sealed|open|interface|abstract ",
@@ -58,6 +59,16 @@ subprojects {
     val klibPathBase = "-Xklib-relative-path-base=${rootDir.absolutePath}"
     tasks.withType<KotlinNativeCompile>().configureEach { compilerOptions.freeCompilerArgs.add(klibPathBase) }
     tasks.withType<Kotlin2JsCompile>().configureEach { compilerOptions.freeCompilerArgs.add(klibPathBase) }
+}
+
+// Every Kotlin compilation (all targets, tests included) fails on a warning. On by default so the
+// pre-push hook, CI and local builds share compiler arguments; -PwarningsAsErrors=false opts out
+// locally while iterating.
+val warningsAsErrors = providers.gradleProperty("warningsAsErrors").map { it.toBoolean() }.orElse(true)
+subprojects {
+    tasks.withType<KotlinCompilationTask<*>>().configureEach {
+        compilerOptions.allWarningsAsErrors.set(warningsAsErrors)
+    }
 }
 
 // The release gate (create-release.yml): a release's POM names the Quartz and mls-kmp versions it
