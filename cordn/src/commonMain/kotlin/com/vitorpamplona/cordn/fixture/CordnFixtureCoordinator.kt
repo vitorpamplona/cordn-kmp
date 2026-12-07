@@ -238,7 +238,7 @@ class CordnFixtureCoordinator(
                     }
                 }
 
-                CoordinatorMethod.KP_LIST.wire ->
+                CoordinatorMethod.KP_LIST.wire -> {
                     buildJsonObject {
                         put(
                             CoordinatorFields.KEY_PACKAGES,
@@ -256,6 +256,7 @@ class CordnFixtureCoordinator(
                             },
                         )
                     }
+                }
 
                 CoordinatorMethod.KP_TAKE.wire -> {
                     val id = args.str(CoordinatorFields.ID)
@@ -389,10 +390,11 @@ class CordnFixtureCoordinator(
                     }
                 }
 
-                CoordinatorMethod.MSG_FETCH_MANY.wire ->
+                CoordinatorMethod.MSG_FETCH_MANY.wire -> {
                     buildJsonObject {
                         put(CoordinatorFields.MESSAGES, buildJsonArray { after(args).forEach { add(it) } })
                     }
+                }
 
                 CoordinatorMethod.MSG_SUB_MANY.wire -> {
                     // The one tool whose answer is not its result. A real
@@ -421,7 +423,9 @@ class CordnFixtureCoordinator(
                     buildJsonObject {}
                 }
 
-                else -> buildJsonObject {}
+                else -> {
+                    buildJsonObject {}
+                }
             }
 
         return success(id, structured)

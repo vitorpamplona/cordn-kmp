@@ -250,16 +250,19 @@ class CordnCoordinatorRegistry(
         lock.withLock {
             sessions[config.pubKey]?.let { existing ->
                 when {
-                    existing.config == config -> existing.also { handoff?.requireNotHandedOff() }
+                    existing.config == config -> {
+                        existing.also { handoff?.requireNotHandedOff() }
+                    }
 
                     // Only the name changed. Reopening for that would cost the
                     // connection and orphan whoever holds the current manager,
                     // for a field the transport has never read.
-                    existing.config.copy(label = config.label) == config ->
+                    existing.config.copy(label = config.label) == config -> {
                         existing.also {
                             it.relabel(config.label)
                             publish()
                         }
+                    }
 
                     else -> {
                         handoff?.requireNotHandedOff()

@@ -1741,6 +1741,7 @@ class CordnGroupManager(
                     afterEpochChange(gid, slot, cursor, emit)
                     emit(Delivery.EpochAdvanced(gid, cursor, group.epoch))
                 }
+
                 // Private-framed: what cordn's reference client emits, for both
                 // application messages and handshake traffic.
                 else -> {
@@ -1756,6 +1757,7 @@ class CordnGroupManager(
                             slot.pendingMessages.addLast(delivered)
                             emit(Delivery.Message(gid, cursor, received, keys.media, receivedAt))
                         }
+
                         // decrypt() applies a Commit, so the epoch has moved already.
                         else -> {
                             if (group.epoch != epoch) afterEpochChange(gid, slot, cursor, emit)

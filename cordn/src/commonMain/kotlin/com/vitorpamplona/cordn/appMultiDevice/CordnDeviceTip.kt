@@ -104,7 +104,7 @@ object CordnDeviceTip {
         inner.tags.forEach { tag ->
             if (tag.size < 2) return@forEach
             when (tag[0]) {
-                TAG_X ->
+                TAG_X -> {
                     when (tag.getOrNull(2)) {
                         KIND_GROUP -> {
                             val gid =
@@ -112,16 +112,28 @@ object CordnDeviceTip {
                                     ?: throw CordnDocumentException("a group x tag carries no gid")
                             groups += CordnTipEntry(address = tag[1], gid = gid)
                         }
+
                         // §4.3 allows exactly one meta entry. A second is a
                         // malformed tip; take the first and ignore the rest
                         // rather than fail, since either could be the real one
                         // and the address check still gates what we accept.
-                        KIND_META -> if (meta == null) meta = tag[1]
-                        else -> Unit
+                        KIND_META -> {
+                            if (meta == null) meta = tag[1]
+                        }
+
+                        else -> {}
                     }
-                TAG_DEK -> if (dek == null) dek = tag[1]
-                TAG_SERVER -> servers += tag[1]
-                else -> Unit
+                }
+
+                TAG_DEK -> {
+                    if (dek == null) dek = tag[1]
+                }
+
+                TAG_SERVER -> {
+                    servers += tag[1]
+                }
+
+                else -> {}
             }
         }
 

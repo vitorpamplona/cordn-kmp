@@ -119,10 +119,12 @@ object CordnPolls {
                     if (tag.size != 3 || !isOptionId(tag[1]) || !CordnCalendar.isSafeDisplayText(tag[2], MAX_OPTION_BYTES)) return null
                     options += Option(tag[1], tag[2])
                 }
+
                 "polltype" -> {
                     if (tag.size != 2 || type != null) return null
                     type = Type.of(tag[1]) ?: return null
                 }
+
                 "endsAt" -> {
                     if (tag.size != 2 || endsAt != null) return null
                     endsAt = CordnCalendar.jsInteger(tag[1])?.takeIf { it > 0 } ?: return null

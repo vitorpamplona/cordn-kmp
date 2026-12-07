@@ -83,15 +83,24 @@ object TsMlsPrivateKeyPackage {
     /** Accepts a bare seed, ts-mls's PKCS#8 blob, or Quartz's `seed || public`. */
     fun seedOf(privateKey: ByteArray): ByteArray =
         when (privateKey.size) {
-            SEED_SIZE -> privateKey
+            SEED_SIZE -> {
+                privateKey
+            }
+
             48 -> {
                 require(privateKey.copyOfRange(0, 16).contentEquals(PKCS8_ED25519_PREFIX)) {
                     "unexpected PKCS#8 Ed25519 header"
                 }
                 privateKey.copyOfRange(16, 48)
             }
-            64 -> privateKey.copyOfRange(0, SEED_SIZE)
-            else -> throw IllegalArgumentException("unsupported Ed25519 private key length ${privateKey.size}")
+
+            64 -> {
+                privateKey.copyOfRange(0, SEED_SIZE)
+            }
+
+            else -> {
+                throw IllegalArgumentException("unsupported Ed25519 private key length ${privateKey.size}")
+            }
         }
 
     fun decode(
