@@ -26,7 +26,8 @@ TASKS=(
     :cordn:jvmTest
 )
 
-./gradlew $QUARTZ_ARGS "${TASKS[@]}" --quiet
+# Explicit, so a ~/.gradle/gradle.properties cannot turn warnings-as-errors off for the push.
+./gradlew $QUARTZ_ARGS -PwarningsAsErrors=true "${TASKS[@]}" --quiet
 
 status=$?
 

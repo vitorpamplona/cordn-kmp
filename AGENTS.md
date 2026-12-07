@@ -66,6 +66,8 @@ checked against ts-mls through Staircase fixtures (`src/commonTest/resources/tsm
   compiles catch most of it on Linux, CI's `test-apple` job the rest. Use `kotlin.concurrent.Volatile`
   and Quartz's `PlatformLock`/`ConcurrentMap`.
 - JVM target is 21, Quartz's: a library can't target a lower JVM than its dependencies. Releases follow semantic versioning; Amethyst pins a version.
+- Compiler warnings are errors in every compilation (tests too); `-PwarningsAsErrors=false` turns that
+  off locally while iterating, never in the pre-push hook or CI.
 - Commits: conventional commits (`feat:`, `fix:`, …). Never `--no-verify`.
 
 ## Verify, don't guess
