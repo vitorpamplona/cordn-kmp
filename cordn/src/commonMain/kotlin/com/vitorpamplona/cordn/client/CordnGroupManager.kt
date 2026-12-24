@@ -1615,8 +1615,7 @@ class CordnGroupManager(
             PendingEpochOperation.Status.CONFIRMED -> {
                 if (slot.group.hasPendingCommit && applyOwnCommit(gid, slot, sealed)) {
                     inbox.noteCurrentEpochReadable()
-                    afterEpochChange(gid, slot, ingestion.cursor, emit)
-                    emit(Delivery.EpochAdvanced(gid, ingestion.cursor, slot.group.epoch, accountPubKey))
+                    epochAdvanced(gid, slot, ingestion.cursor, accountPubKey, emit)
                 } else {
                     emit(Delivery.Echo(gid, ingestion.cursor))
                 }
@@ -1668,8 +1667,25 @@ class CordnGroupManager(
         inbox.update(op.copy(status = PendingEpochOperation.Status.CONFIRMED, landedAt = cursor))
         inbox.noteCurrentEpochReadable()
         if (inFlight[op.sealedBase64] != null) inFlight[op.sealedBase64] = CommitOutcome.APPLIED
+        epochAdvanced(gid, slot, cursor, accountPubKey, emit)
+    }
+
+    /**
+     * The group moved to a new epoch at [cursor], by [committer]'s Commit: reported first, then
+     * what the move settles ([afterEpochChange]). A listener that refreshes on the first delivery
+     * of a Commit sees the advance, and who made it, before any "change lost" it caused.
+     */
+    private fun epochAdvanced(
+        gid: String,
+        slot: Slot,
+        cursor: Long,
+        committer: HexKey?,
+        emit: (Delivery) -> Unit,
+    ) {
+        // Derived before the listener runs, so [mediaKeyFor] reads the new epoch's key.
+        keysOf(slot)
+        emit(Delivery.EpochAdvanced(gid, cursor, slot.group.epoch, committer))
         afterEpochChange(gid, slot, cursor, emit)
-        emit(Delivery.EpochAdvanced(gid, cursor, slot.group.epoch, accountPubKey))
     }
 
     /**
@@ -1773,8 +1789,7 @@ class CordnGroupManager(
                     group.processFramedCommit(opened)
                     // Read and applied at our epoch: proof that this device is on the group's line.
                     inbox.noteCurrentEpochReadable()
-                    afterEpochChange(gid, slot, cursor, emit)
-                    emit(Delivery.EpochAdvanced(gid, cursor, group.epoch, committer))
+                    epochAdvanced(gid, slot, cursor, committer, emit)
                 }
 
                 // Private-framed: what cordn's reference client emits, for both
@@ -1797,8 +1812,12 @@ class CordnGroupManager(
 
                         // decrypt() applies a Commit, so the epoch has moved already.
                         else -> {
-                            if (group.epoch != epoch) afterEpochChange(gid, slot, cursor, emit)
-                            emit(Delivery.EpochAdvanced(gid, cursor, group.epoch, identitiesBefore[decrypted.senderLeafIndex]))
+                            val committer = identitiesBefore[decrypted.senderLeafIndex]
+                            if (group.epoch != epoch) {
+                                epochAdvanced(gid, slot, cursor, committer, emit)
+                            } else {
+                                emit(Delivery.EpochAdvanced(gid, cursor, group.epoch, committer))
+                            }
                         }
                     }
                 }

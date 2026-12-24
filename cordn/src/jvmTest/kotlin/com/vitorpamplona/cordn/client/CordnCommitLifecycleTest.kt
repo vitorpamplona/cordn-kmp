@@ -767,4 +767,23 @@ class CordnCommitLifecycleTest {
             assertEquals(2L, advanced.epoch)
             assertEquals(alice, advanced.committer)
         }
+
+    @Test
+    fun `an epoch advance is delivered before the commit it made lost`() =
+        runTest {
+            // A timeline that refreshes on the first delivery of a Commit must see the advance,
+            // with its committer, before the "change lost" that advance caused.
+            val g = aliceAndBob()
+            g.coordinator.failNextPost = true
+            assertFailsWith<CordnGroupException> { g.alice.updateGroupMetadata(gid) { it.copy(name = "alice's") } }
+            g.bob.updateGroupMetadata(gid) { it.copy(name = "bob's") }
+
+            val delivered = mutableListOf<CordnGroupManager.Delivery>()
+            g.alice.deliveryListener = { delivered += it }
+            g.alice.catchUp { delivered += it }
+
+            val order = delivered.filter { it is CordnGroupManager.Delivery.EpochAdvanced || it is CordnGroupManager.Delivery.CommitLost }
+            assertEquals(listOf("EpochAdvanced", "CommitLost"), order.map { it::class.simpleName }, "delivered: $delivered")
+            assertEquals(bob, (order.first() as CordnGroupManager.Delivery.EpochAdvanced).committer)
+        }
 }
