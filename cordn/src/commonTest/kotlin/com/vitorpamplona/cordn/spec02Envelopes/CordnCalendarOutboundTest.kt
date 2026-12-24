@@ -23,6 +23,7 @@ package com.vitorpamplona.cordn.spec02Envelopes
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 /** [CordnCalendar.timedEvent], [CordnCalendar.allDayEvent] and [CordnCalendar.cancelTags], as cordn-web writes them. */
@@ -88,6 +89,17 @@ class CordnCalendarOutboundTest {
         assertFailsWith<IllegalArgumentException> { CordnCalendar.allDayEvent("x", "T", startDate = "2026-01-05", endDate = "2026-01-05") }
         assertFailsWith<IllegalArgumentException> { CordnCalendar.timedEvent("has:colon", "T", startSeconds = 100L, endSeconds = null, timeZone = "UTC") }
         assertFailsWith<IllegalArgumentException> { CordnCalendar.timedEvent("x", "T", startSeconds = 100L, endSeconds = null, timeZone = "UTC", link = "javascript:alert(1)") }
+    }
+
+    @Test
+    fun anOffsetZoneIsRefusedAsTheZone() {
+        // What java.time names a fixed-offset zone: not an IANA name, so cordn-web refuses it.
+        assertFalse(CordnCalendar.isTimeZoneId("GMT+05:30"))
+        assertFalse(CordnCalendar.isTimeZoneId("+05:30"))
+        assertTrue(CordnCalendar.isTimeZoneId("Asia/Kolkata"))
+        assertTrue(CordnCalendar.isTimeZoneId("UTC"))
+        val error = assertFailsWith<IllegalArgumentException> { CordnCalendar.timedEvent("x", "T", startSeconds = 100L, endSeconds = null, timeZone = "GMT+05:30") }
+        assertTrue(error.message!!.contains("GMT+05:30"), "the cause is the zone: ${error.message}")
     }
 
     @Test

@@ -237,7 +237,8 @@ object CordnCalendar {
      * `D` per UTC day it covers, the zone ids, `location`, `image`, `r` and an `alt`.
      *
      * Throws [IllegalArgumentException] for an event [isValidEvent] refuses, so a caller can never
-     * send one other clients would show as unsupported.
+     * send one other clients would show as unsupported; a [timeZone] that is not [isTimeZoneId]
+     * (or empty) is named as the cause.
      */
     fun timedEvent(
         d: String,
@@ -250,6 +251,7 @@ object CordnCalendar {
         link: String = "",
         image: String = "",
     ): Outbound {
+        require(timeZone.isEmpty() || isTimeZoneId(timeZone)) { "\"$timeZone\" is not a zone id other clients accept; send an IANA name, \"UTC\" or \"\"" }
         val name = title.trim()
         val tags = mutableListOf(arrayOf("d", d), arrayOf("title", name), arrayOf("start", startSeconds.toString()))
         endSeconds?.let { tags += arrayOf("end", it.toString()) }
@@ -493,6 +495,13 @@ object CordnCalendar {
      * accepted here and refused there.
      */
     private fun looksLikeTimeZone(value: String): Boolean = TZID.matches(value)
+
+    /**
+     * Whether [value] has the shape of a zone id a calendar event may carry (`Area/Location`,
+     * `UTC`). A fixed-offset id (`GMT+05:30`, `+05:30`, what `java.time` names a zone without a
+     * region) does not: a caller holding one sends `"UTC"` or no zone instead.
+     */
+    fun isTimeZoneId(value: String): Boolean = looksLikeTimeZone(value)
 
     private val TZID = Regex("^[A-Za-z][A-Za-z0-9_+-]*(/[A-Za-z0-9_+-]+)*$")
 
