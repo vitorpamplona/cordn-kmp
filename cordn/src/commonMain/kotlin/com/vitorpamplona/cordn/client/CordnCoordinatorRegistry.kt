@@ -24,6 +24,7 @@ import com.vitorpamplona.cordn.spec00Coordinator.CoordinatorException
 import com.vitorpamplona.cordn.spec00Coordinator.CoordinatorServerInfo
 import com.vitorpamplona.cordn.spec00Coordinator.ICoordinator
 import com.vitorpamplona.quartz.nip01Core.core.HexKey
+import com.vitorpamplona.quartz.nip01Core.signers.NostrSigner
 import com.vitorpamplona.quartz.utils.Log
 import com.vitorpamplona.quartz.utils.TimeUtils
 import kotlinx.coroutines.currentCoroutineContext
@@ -220,6 +221,12 @@ class CordnCoordinatorRegistry(
      * and MLS does not recover. A label-only change is still allowed; it advances no epoch.
      */
     private val handoff: CordnHandoffState? = null,
+    /**
+     * The account's signer, for the account identity proof every leaf of this account carries
+     * ([com.vitorpamplona.cordn.groups.CordnAccountIdentityProof]). Null writes none, and
+     * Staircase shows this account as "key not confirmed".
+     */
+    private val proofSigner: NostrSigner? = null,
 ) {
     private val lock = Mutex()
 
@@ -334,6 +341,31 @@ class CordnCoordinatorRegistry(
     }
 
     /**
+     * Writes the account identity proof into this account's own leaf in groups that lack one,
+     * at most [maxCommits] groups per call ([CordnGroupManager.ensureOwnLeafProof]): each is a
+     * commit, so they are spread out rather than made all at once. A group that fails (behind,
+     * a lost race) is skipped and tried on a later call.
+     *
+     * @return how many groups got their proof.
+     */
+    suspend fun ensureLeafProofs(maxCommits: Int = 1): Int {
+        if (proofSigner == null) return 0
+        var made = 0
+        for (session in published.values) {
+            for (gid in session.manager.gids.value) {
+                if (made >= maxCommits) return made
+                try {
+                    if (session.manager.ensureOwnLeafProof(gid)) made++
+                } catch (e: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    Log.w(TAG, "could not write the identity proof into ${gid.take(8)}: ${e.message}", e)
+                }
+            }
+        }
+        return made
+    }
+
+    /**
      * Every invitation waiting for this account on the open coordinators, opened but not answered.
      *
      * One round trip per open coordinator, made when asked and at no other time: every call to a
@@ -399,7 +431,7 @@ class CordnCoordinatorRegistry(
     private suspend fun open(config: CoordinatorConfig): CordnSession {
         val scope = scopes.open(accountPubKey, config)
         val health = CoordinatorHealth()
-        val keyPackages = CordnKeyPackages(accountPubKey, scope.coordinator, scope.keyPackageStore)
+        val keyPackages = CordnKeyPackages(accountPubKey, scope.coordinator, scope.keyPackageStore, proofSigner)
         val manager =
             CordnGroupManager(
                 accountPubKey = accountPubKey,
@@ -407,6 +439,7 @@ class CordnCoordinatorRegistry(
                 coordinator = scope.coordinator,
                 store = scope.groupStore,
                 health = health,
+                proofSigner = proofSigner,
             )
         // A Welcome answered is a single-use KeyPackage whose private half has no use left.
         manager.onKeyPackageSpent = keyPackages::spent

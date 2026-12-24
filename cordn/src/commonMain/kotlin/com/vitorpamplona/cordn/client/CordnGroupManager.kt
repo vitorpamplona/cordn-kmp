@@ -22,6 +22,7 @@ package com.vitorpamplona.cordn.client
 
 import com.vitorpamplona.cordn.appEncryptedMedia.CordnMediaEncryption
 import com.vitorpamplona.cordn.appGroupRef.CordnGroupRef
+import com.vitorpamplona.cordn.groups.CordnAccountIdentityProof
 import com.vitorpamplona.cordn.groups.CordnCredential
 import com.vitorpamplona.cordn.groups.CordnGroupPolicy
 import com.vitorpamplona.cordn.spec00Coordinator.ConsumedJoinRequestRef
@@ -56,6 +57,7 @@ import com.vitorpamplona.mls.group.StagedCommitState
 import com.vitorpamplona.mls.messages.CommitResult
 import com.vitorpamplona.mls.messages.KeyPackageBundle
 import com.vitorpamplona.quartz.nip01Core.core.HexKey
+import com.vitorpamplona.quartz.nip01Core.signers.NostrSigner
 import com.vitorpamplona.quartz.utils.Log
 import com.vitorpamplona.quartz.utils.TimeUtils
 import com.vitorpamplona.quartz.utils.concurrent.ConcurrentMap
@@ -120,6 +122,11 @@ class CordnGroupManager(
     val health: CoordinatorHealth = CoordinatorHealth(),
     /** Seconds. Injected so tests are not at the mercy of the wall clock. */
     private val clock: () -> Long = { TimeUtils.now() },
+    /**
+     * The account's signer, for the account identity proof in the leaf of every group this
+     * creates ([CordnAccountIdentityProof]) and for [ensureOwnLeafProof]. Null writes none.
+     */
+    private val proofSigner: NostrSigner? = null,
 ) : CordnSyncSource {
     /** Each group this manager holds, with what is cached and saved of it. */
     private val groups = ConcurrentMap<String, Slot>()
@@ -436,9 +443,15 @@ class CordnGroupManager(
             withGroup(gid) {
                 requireRestorable(gid)
                 require(groups[gid] == null) { "already in a group with gid $gid" }
+                // The creator's own leaf needs its proof from the start: it can only be added
+                // later by a commit of ours.
+                val leaf = proofSigner?.let { CordnAccountIdentityProof.newLeafIdentity(it) }
                 val group =
                     MlsGroup.create(
                         identity = CordnCredential.of(accountPubKey).identity,
+                        signingKey = leaf?.keyPair?.privateKey,
+                        leafExtensions = leaf?.leafExtensions ?: emptyList(),
+                        capabilities = if (leaf != null) CordnAccountIdentityProof.leafCapabilities() else CordnGroupPolicy.defaultLeafCapabilities,
                         policy = CordnGroupPolicy,
                         initialExtensions = listOf(metadata.toExtension()),
                         // See [gidFrom]: this is what lets a joiner -- ours or theirs --
@@ -650,6 +663,42 @@ class CordnGroupManager(
                     it.stageCommit()
                 }
             RemovalResult(gid, targetPubKey, committed.cursor)
+        }
+    }
+
+    /**
+     * Each member account of [gid] and whether Staircase would show its key as confirmed: every
+     * leaf of that account carries a valid account identity proof ([CordnAccountIdentityProof]).
+     * Empty for a group this manager does not hold.
+     */
+    fun confirmedMembers(gid: String): Map<HexKey, Boolean> = group(gid)?.let { CordnAccountIdentityProof.confirmedMembers(it) } ?: emptyMap()
+
+    /**
+     * Writes the account identity proof into our own leaf in [gid] when it has none, with one
+     * commit that changes nothing else. Our signature key is kept, so the proof is over the key
+     * the leaf already has. For groups made or joined before leaves carried proofs; Staircase
+     * does the same on its next own commit.
+     *
+     * @return true when a commit was made; false when the leaf already had a proof, or there is
+     *   no signer to make one.
+     */
+    suspend fun ensureOwnLeafProof(gid: String): Boolean {
+        val signer = proofSigner ?: return false
+        return withGroup(gid) {
+            if (CordnAccountIdentityProof.ownLeafConfirmed(requireGroup(gid))) return@withGroup false
+            prepareToCommit(gid)
+            val current = requireGroup(gid)
+            if (CordnAccountIdentityProof.ownLeafConfirmed(current)) return@withGroup false
+            val ownLeaf = current.members().first { it.first == current.leafIndex }.second
+            val proof = CordnAccountIdentityProof.create(signer, ownLeaf.signatureKey)
+            stageAndPost(gid) { group ->
+                group.advertiseInNextCommit(
+                    CordnAccountIdentityProof.leafCapabilities(ownLeaf.capabilities),
+                    CordnAccountIdentityProof.withProof(ownLeaf.extensions, proof),
+                )
+                group.stageCommit()
+            }
+            true
         }
     }
 
