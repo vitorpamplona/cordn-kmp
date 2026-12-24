@@ -667,6 +667,29 @@ class CordnGroupManager(
     }
 
     /**
+     * Deletes [gid] from this device: its MLS state, cursor and stored messages. Sends [goodbye]
+     * first when given, as a normal message the others read.
+     *
+     * The account stays a member, as it does when Staircase deletes a chat "from this device":
+     * cordn has no self-removal ([removeMember]), so leaving for good is an admin removing us.
+     * Nothing is committed, and the others see no change but the goodbye. Our leaf stays in their
+     * tree and the coordinator keeps the stream; a later invitation (a new Welcome) brings the
+     * group back.
+     */
+    suspend fun forgetGroup(
+        gid: String,
+        goodbye: String? = null,
+    ) {
+        if (!goodbye.isNullOrBlank()) send(gid, goodbye)
+        withGroup(gid) {
+            requireSlot(gid)
+            groups.remove(gid)
+            store.deleteGroup(gid)
+        }
+        publishGids()
+    }
+
+    /**
      * Each member account of [gid] and whether Staircase would show its key as confirmed: every
      * leaf of that account carries a valid account identity proof ([CordnAccountIdentityProof]).
      * Empty for a group this manager does not hold.
