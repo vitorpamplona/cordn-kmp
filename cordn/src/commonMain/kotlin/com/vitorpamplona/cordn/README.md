@@ -110,10 +110,12 @@ emoji tag; and the voice-note waveform was in a format each client discarded fro
    a member who is not listed, and allows an Update, a SelfRemove or a PSK from
    anyone. `CordnGroupPolicy.authorizeCommit` matches that exactly, in both
    directions: stricter or looser forks the epoch against the reference. An
-   empty list means **egalitarian**, permanently — Marmot reads the same empty
-   set as "bootstrap, gate still open" and adds rules cordn lacks (self-demotion
-   before leaving, depletion), which is why no authorization code is shared
-   between them.
+   empty list means **egalitarian**: every member may add, remove and change the
+   metadata, and that includes naming admins, after which the gate applies (and an
+   admin who empties the list again makes the group egalitarian again). It is no
+   bootstrap window that closes by itself. Marmot reads the same empty set as
+   "bootstrap, gate still open" and adds rules cordn lacks (self-demotion before
+   leaving, depletion), which is why no authorization code is shared between them.
 
 2. **The credential is 64 ASCII bytes of hex, not 32 raw bytes.** `spec/00.md`
    §6 requires "the canonical encoded Nostr public key" and explicitly declines

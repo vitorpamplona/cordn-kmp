@@ -131,7 +131,7 @@ data class CordnGroupMetadata(
         /**
          * `admin_pubkeys` for a group [creator] is about to create.
          *
-         * Empty when [egalitarian] (`spec/01.md` §5.3: every member equal, for good); otherwise
+         * Empty when [egalitarian] (`spec/01.md` §5.3: every member equal, until one names admins); otherwise
          * [creator] first and then [coAdmins]. Never [coAdmins] alone: `CordnGroupPolicy`
          * enforces a non-empty list, so a group whose creator is not on it is one whose only
          * member cannot invite anybody.
