@@ -47,6 +47,8 @@ import com.vitorpamplona.mls.codec.TlsReader
 import com.vitorpamplona.mls.framing.ContentType
 import com.vitorpamplona.mls.framing.MlsMessage
 import com.vitorpamplona.mls.framing.PrivateMessage
+import com.vitorpamplona.mls.framing.PublicMessage
+import com.vitorpamplona.mls.framing.SenderType
 import com.vitorpamplona.mls.framing.WireFormat
 import com.vitorpamplona.mls.group.MlsGroup
 import com.vitorpamplona.mls.group.MlsGroupState
@@ -205,7 +207,25 @@ class CordnGroupManager(
             override val gid: String,
             val cursor: Long,
             val epoch: Long,
-        ) : Delivery
+            /**
+             * Who committed it: the member at the Commit's sender leaf, read off the tree it was
+             * sent from. Null when the sender's leaf names no cordn identity (an external commit).
+             * What lets a timeline say "Alice added Bob" rather than only "Bob is now in the group".
+             */
+            val committer: HexKey? = null,
+        ) : Delivery {
+            /** The 1.7 constructor, kept so code compiled against it still links. */
+            @Deprecated("Use the primary constructor.", level = DeprecationLevel.HIDDEN)
+            constructor(gid: String, cursor: Long, epoch: Long) : this(gid, cursor, epoch, null)
+
+            /** The 1.7 `copy`, kept so code compiled against it still links. */
+            @Deprecated("Use copy with committer.", level = DeprecationLevel.HIDDEN)
+            fun copy(
+                gid: String = this.gid,
+                cursor: Long = this.cursor,
+                epoch: Long = this.epoch,
+            ): EpochAdvanced = EpochAdvanced(gid, cursor, epoch, committer)
+        }
 
         /** Our own message coming back, already accounted for. */
         data class Echo(
@@ -1596,7 +1616,7 @@ class CordnGroupManager(
                 if (slot.group.hasPendingCommit && applyOwnCommit(gid, slot, sealed)) {
                     inbox.noteCurrentEpochReadable()
                     afterEpochChange(gid, slot, ingestion.cursor, emit)
-                    emit(Delivery.EpochAdvanced(gid, ingestion.cursor, slot.group.epoch))
+                    emit(Delivery.EpochAdvanced(gid, ingestion.cursor, slot.group.epoch, accountPubKey))
                 } else {
                     emit(Delivery.Echo(gid, ingestion.cursor))
                 }
@@ -1649,7 +1669,7 @@ class CordnGroupManager(
         inbox.noteCurrentEpochReadable()
         if (inFlight[op.sealedBase64] != null) inFlight[op.sealedBase64] = CommitOutcome.APPLIED
         afterEpochChange(gid, slot, cursor, emit)
-        emit(Delivery.EpochAdvanced(gid, cursor, slot.group.epoch))
+        emit(Delivery.EpochAdvanced(gid, cursor, slot.group.epoch, accountPubKey))
     }
 
     /**
@@ -1688,6 +1708,18 @@ class CordnGroupManager(
             else -> {
                 group.decrypt(opened).contentType == ContentType.COMMIT
             }
+        }
+
+    /** The member a public-framed handshake [opened] came from, at [slot]'s current epoch. */
+    private fun committerOf(
+        opened: ByteArray,
+        slot: Slot,
+    ): HexKey? =
+        try {
+            val sender = PublicMessage.decodeTls(TlsReader(MlsMessage.decodeTls(TlsReader(opened)).payload)).sender
+            if (sender.senderType == SenderType.MEMBER) identitiesOf(slot)[sender.leafIndex] else null
+        } catch (e: Exception) {
+            null
         }
 
     /** Whether [opened] is a handshake (a Commit or a proposal) rather than an application message. */
@@ -1735,16 +1767,21 @@ class CordnGroupManager(
                 // Public-framed handshake: what this engine emits, and what
                 // Marmot uses throughout.
                 WireFormat.PUBLIC_MESSAGE -> {
+                    // The sender leaf indexes the tree the Commit was sent from, so it is read
+                    // against this epoch's members, before the Commit changes them.
+                    val committer = committerOf(opened, slot)
                     group.processFramedCommit(opened)
                     // Read and applied at our epoch: proof that this device is on the group's line.
                     inbox.noteCurrentEpochReadable()
                     afterEpochChange(gid, slot, cursor, emit)
-                    emit(Delivery.EpochAdvanced(gid, cursor, group.epoch))
+                    emit(Delivery.EpochAdvanced(gid, cursor, group.epoch, committer))
                 }
 
                 // Private-framed: what cordn's reference client emits, for both
                 // application messages and handshake traffic.
                 else -> {
+                    // This epoch's members, before decrypt() applies a Commit and changes them.
+                    val identitiesBefore = identitiesOf(slot)
                     val decrypted = group.decrypt(opened)
                     inbox.noteCurrentEpochReadable()
                     when (decrypted.contentType) {
@@ -1761,7 +1798,7 @@ class CordnGroupManager(
                         // decrypt() applies a Commit, so the epoch has moved already.
                         else -> {
                             if (group.epoch != epoch) afterEpochChange(gid, slot, cursor, emit)
-                            emit(Delivery.EpochAdvanced(gid, cursor, group.epoch))
+                            emit(Delivery.EpochAdvanced(gid, cursor, group.epoch, identitiesBefore[decrypted.senderLeafIndex]))
                         }
                     }
                 }

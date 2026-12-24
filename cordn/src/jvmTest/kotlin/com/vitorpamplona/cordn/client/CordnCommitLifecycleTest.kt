@@ -30,6 +30,7 @@ import com.vitorpamplona.cordn.spec02Envelopes.CordnEnvelope
 import com.vitorpamplona.cordn.spec03Payloads.SealedPayload
 import com.vitorpamplona.cordn.sync.EchoState
 import com.vitorpamplona.cordn.sync.GroupCursor
+import com.vitorpamplona.mls.framing.WireFormat
 import com.vitorpamplona.mls.group.MlsGroup
 import com.vitorpamplona.mls.messages.KeyPackageBundle
 import com.vitorpamplona.quartz.nip01Core.core.Event
@@ -730,5 +731,40 @@ class CordnCommitLifecycleTest {
 
             assertTrue(delivered.none { it is CordnGroupManager.Delivery.Message }, "shown: $delivered")
             assertTrue(g.alice.storedMessages(gid).isEmpty())
+        }
+
+    @Test
+    fun `an epoch advance names who committed it`() =
+        runTest {
+            // cordn-web words its system rows "X added Y", "X renamed the group": a timeline
+            // can only do the same if the delivery says who X was.
+            val g = aliceAndBob()
+            g.alice.updateGroupMetadata(gid) { it.copy(name = "renamed") }
+
+            val delivered = mutableListOf<CordnGroupManager.Delivery>()
+            g.bob.catchUp { delivered += it }
+
+            val advanced = delivered.filterIsInstance<CordnGroupManager.Delivery.EpochAdvanced>().single()
+            assertEquals(2L, advanced.epoch)
+            assertEquals(alice, advanced.committer, "the member whose Commit it was")
+        }
+
+    @Test
+    fun `a private-framed commit, as cordn-web sends them, names its committer too`() =
+        runTest {
+            val g = aliceAndBob()
+            // Alice's device as cordn-web would commit from it: a private-framed Commit, sealed
+            // under the epoch it leaves.
+            val aliceGroup = MlsGroup.restore(g.alice.group(gid)!!.saveState(), CordnGroupPolicy)
+            val key = SealedPayload.applicationKey(aliceGroup)
+            val commit = aliceGroup.commit(wireFormat = WireFormat.PRIVATE_MESSAGE)
+            g.coordinator.inject(gid, SealedPayload.seal(commit.framedCommitBytes, key))
+
+            val delivered = mutableListOf<CordnGroupManager.Delivery>()
+            g.bob.catchUp { delivered += it }
+
+            val advanced = delivered.filterIsInstance<CordnGroupManager.Delivery.EpochAdvanced>().single()
+            assertEquals(2L, advanced.epoch)
+            assertEquals(alice, advanced.committer)
         }
 }
