@@ -20,6 +20,7 @@
  */
 package com.vitorpamplona.cordn.spec02Envelopes
 
+import com.vitorpamplona.crypto.random.RandomInstance
 import com.vitorpamplona.quartz.nip01Core.core.HexKey
 import com.vitorpamplona.quartz.nip01Core.core.TagArray
 import com.vitorpamplona.quartz.nip01Core.core.fastFirstOrNull
@@ -202,6 +203,135 @@ object CordnCalendar {
             arrayOf("p", event.pubKey),
             arrayOf("alt", "RSVP: ${rsvpLabel(status)}"),
         )
+    }
+
+    /** A calendar event ready to send: its envelope's kind, content and tags. */
+    class Outbound(
+        val kind: Int,
+        val content: String,
+        val tags: TagArray,
+    )
+
+    /** What a cancellation's `content` says, as cordn-web sends it. */
+    const val CANCEL_CONTENT = "Calendar event cancelled"
+
+    /** cordn-web's `CALENDAR_MAX_DAYS`: how many `D` day tags a timed event carries at most. */
+    const val MAX_DAYS = 366
+
+    /**
+     * A fresh `d` for a new event: 32 hex characters, as cordn-web makes one (a UUID without its
+     * dashes). Reuse an event's `d` for every revision of it; a new `d` is a new event.
+     */
+    fun newIdentifier(): String =
+        buildString(32) {
+            RandomInstance.bytes(16).forEach { b ->
+                val v = b.toInt() and 0xFF
+                append(HEX[v shr 4])
+                append(HEX[v and 0x0F])
+            }
+        }
+
+    /**
+     * A kind 31923 event from [startSeconds] to [endSeconds] (exclusive, optional) in [timeZone],
+     * tagged as cordn-web's `createCalendarEventMessage` tags it: `d`, `title`, `start`, `end`, a
+     * `D` per UTC day it covers, the zone ids, `location`, `image`, `r` and an `alt`.
+     *
+     * Throws [IllegalArgumentException] for an event [isValidEvent] refuses, so a caller can never
+     * send one other clients would show as unsupported.
+     */
+    fun timedEvent(
+        d: String,
+        title: String,
+        startSeconds: Long,
+        endSeconds: Long?,
+        timeZone: String,
+        description: String = "",
+        location: String = "",
+        link: String = "",
+        image: String = "",
+    ): Outbound {
+        val name = title.trim()
+        val tags = mutableListOf(arrayOf("d", d), arrayOf("title", name), arrayOf("start", startSeconds.toString()))
+        endSeconds?.let { tags += arrayOf("end", it.toString()) }
+        val last = if (endSeconds != null && endSeconds > startSeconds) endSeconds - 1 else startSeconds
+        var day = floorDiv(startSeconds, SECONDS_PER_DAY)
+        val finalDay = floorDiv(last, SECONDS_PER_DAY)
+        var days = 0
+        while (day <= finalDay && days < MAX_DAYS) {
+            tags += arrayOf("D", day.toString())
+            day++
+            days++
+        }
+        tags += arrayOf("start_tzid", timeZone)
+        if (endSeconds != null) tags += arrayOf("end_tzid", timeZone)
+        return finish(CordnMessageKinds.CALENDAR_TIME, name, description, location, link, image, tags)
+    }
+
+    /**
+     * A kind 31922 event over whole days, [startDate] to [endDate] (ISO `YYYY-MM-DD`, the end
+     * exclusive and optional), tagged as cordn-web tags one. Throws [IllegalArgumentException] for
+     * an event [isValidEvent] refuses.
+     */
+    fun allDayEvent(
+        d: String,
+        title: String,
+        startDate: String,
+        endDate: String?,
+        description: String = "",
+        location: String = "",
+        link: String = "",
+        image: String = "",
+    ): Outbound {
+        val name = title.trim()
+        val tags = mutableListOf(arrayOf("d", d), arrayOf("title", name), arrayOf("start", startDate))
+        endDate?.let { tags += arrayOf("end", it) }
+        return finish(CordnMessageKinds.CALENDAR_DATE, name, description, location, link, image, tags)
+    }
+
+    private fun finish(
+        kind: Int,
+        title: String,
+        description: String,
+        location: String,
+        link: String,
+        image: String,
+        tags: MutableList<Array<String>>,
+    ): Outbound {
+        location.trim().takeIf { it.isNotEmpty() }?.let { tags += arrayOf("location", it) }
+        image.trim().takeIf { it.isNotEmpty() }?.let { tags += arrayOf("image", it) }
+        link.trim().takeIf { it.isNotEmpty() }?.let { tags += arrayOf("r", it) }
+        // NIP-31: what a client that cannot draw calendar events shows instead.
+        tags += arrayOf("alt", "Calendar event: $title")
+        val out = Outbound(kind, description.trim(), tags.toTypedArray())
+        require(isValidEvent(out.kind, out.content, out.tags)) { "not a calendar event every client accepts" }
+        return out
+    }
+
+    /**
+     * Kind 5 tags cancelling [event] (§6), as cordn-web's `createCalendarCancelTags` writes them:
+     * the `a` coordinate, which cancels every revision so far, the latest revision's `e`, so its
+     * chat row hides through the ordinary deletion fold too, its `k`, and an `alt`. Send it with
+     * [CANCEL_CONTENT]. Only the event's author can cancel it: [fold] ignores anyone else's.
+     */
+    fun cancelTags(event: CordnEnvelope): TagArray {
+        require(isValidEvent(event.kind, event.content, event.tags)) { "not a calendar event every client accepts" }
+        val d = event.tags.tagValue("d")!!
+        return arrayOf(
+            arrayOf("a", coordinate(event.kind, event.pubKey, d)),
+            arrayOf("e", event.id, "", event.pubKey),
+            arrayOf("k", event.kind.toString()),
+            arrayOf("alt", CANCEL_CONTENT),
+        )
+    }
+
+    private const val SECONDS_PER_DAY = 86_400L
+
+    private fun floorDiv(
+        a: Long,
+        b: Long,
+    ): Long {
+        val q = a / b
+        return if (a % b != 0L && (a < 0) != (b < 0)) q - 1 else q
     }
 
     /** cordn-web's `CALENDAR_RSVP_LABELS`: what an RSVP says to a client that cannot read one. */
