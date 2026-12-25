@@ -52,6 +52,11 @@ import kotlinx.coroutines.withTimeoutOrNull
  * - **Privacy.** [setShowTyping] and [setShowOnline] off send nothing of that kind and close a
  *   lease that is running (Staircase's "Show when I'm typing/online"). The screens hide others'
  *   signals too, which is the app's to do.
+ * - **Foreground** (Staircase's "The foreground rule"): [setForeground] off says `stop` and
+ *   `offline` where their opening states went out and sends nothing until on again. A typing lease
+ *   is over for good; the presence held waits and says `online` again when the app comes back.
+ * - **Rounds.** Presence posts go one every [PRESENCE_SPACING_MS], so twenty chats are a round of
+ *   six seconds, never one burst.
  * - **Budget** (Staircase's, `docs/live-signals.md` "The budget"): at most [PER_MINUTE] posts a
  *   minute and [BURST] at once; presence leaves the last [RESERVE] to typing; a closing state may
  *   take the bucket [RESERVE] below empty so it is the last to be skipped. A skipped signal is
@@ -61,6 +66,8 @@ class CordnLiveLeases(
     private val scope: CoroutineScope,
     /** Unix ms, for the budget. */
     private val now: () -> Long = { TimeUtils.nowMillis() },
+    /** The gap between two presence posts of these leases, so many chats are a round and never one burst. */
+    private val presenceSpacingMs: Long = PRESENCE_SPACING_MS,
     private val send: suspend (gid: String, state: CordnLiveState) -> Boolean,
 ) {
     private inner class Lease(
@@ -107,6 +114,12 @@ class CordnLiveLeases(
 
     @kotlin.concurrent.Volatile
     private var showOnline = true
+
+    @kotlin.concurrent.Volatile
+    private var foreground = true
+
+    /** One presence post at a time, [presenceSpacingMs] apart. */
+    private val presencePacer = Mutex()
 
     /** The chats whose presence the screens hold, said or not (off, or closed). */
     private val presenceWanted = mutableSetOf<String>()
@@ -159,6 +172,24 @@ class CordnLiveLeases(
         }
     }
 
+    /**
+     * Whether the app is in front. Off says `stop` and `offline` where `start` and `online` went
+     * out and holds everything back; on says `online` again in the chats held. Typing is not
+     * resumed: a new edit starts it.
+     */
+    fun setForeground(inFront: Boolean) {
+        commands.trySend {
+            if (foreground == inFront) return@trySend
+            foreground = inFront
+            if (inFront) {
+                presenceWanted.toList().forEach { startPresence(it) }
+            } else {
+                typing.keys.toList().forEach { close(typing.remove(it), CordnLiveState.Typing(false)) }
+                presence.keys.toList().forEach { close(presence.remove(it), CordnLiveState.Presence(false)) }
+            }
+        }
+    }
+
     /** The chats whose presence is held, for a replacement to take over ([close]). */
     fun presenceHeld(): Set<String> = presenceWanted.toSet()
 
@@ -180,7 +211,7 @@ class CordnLiveLeases(
         nonEmpty: Boolean,
     ) {
         commands.trySend {
-            if (closed || !showTyping) return@trySend
+            if (closed || !showTyping || !foreground) return@trySend
             if (!nonEmpty) {
                 close(typing.remove(gid), CordnLiveState.Typing(false))
                 return@trySend
@@ -228,15 +259,18 @@ class CordnLiveLeases(
     /** Starts [gid]'s presence lease if it may run and is not running. On the command loop. */
     private fun startPresence(gid: String) {
         run {
-            if (closed || !showOnline) return
+            if (closed || !showOnline || !foreground) return
             if (presence[gid]?.job?.isActive == true) return
             val lease = Lease(gid)
             presence[gid] = lease
             lease.job =
                 scope.launch {
                     while (true) {
-                        withContext(NonCancellable) { lease.post(CordnLiveState.Presence(true)) }
-                        delay(PRESENCE_RENEW_MS)
+                        presencePacer.withLock {
+                            withContext(NonCancellable) { lease.post(CordnLiveState.Presence(true)) }
+                            delay(presenceSpacingMs)
+                        }
+                        delay(PRESENCE_RENEW_MS - presenceSpacingMs)
                     }
                 }
         }
@@ -266,6 +300,9 @@ class CordnLiveLeases(
         const val TYPING_RENEW_MS = 8_000L
         const val TYPING_IDLE_MS = 5_000L
         const val PRESENCE_RENEW_MS = 30_000L
+
+        /** Staircase's 300 ms between two room presence posts. */
+        const val PRESENCE_SPACING_MS = 300L
 
         /** Live posts a minute to one coordinator: half of newlay's 120, the rest for real messages. */
         const val PER_MINUTE = 60

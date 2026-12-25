@@ -189,7 +189,7 @@ class CordnLiveLeasesTest {
         runTest {
             var posts = 0
             val leases =
-                CordnLiveLeases(backgroundScope, now = { testScheduler.currentTime }) { _, _ ->
+                CordnLiveLeases(backgroundScope, now = { testScheduler.currentTime }, presenceSpacingMs = 0) { _, _ ->
                     posts++
                     true
                 }
@@ -201,5 +201,57 @@ class CordnLiveLeasesTest {
             leases.typed("g0", nonEmpty = true)
             runCurrent()
             assertEquals(CordnLiveLeases.BURST - CordnLiveLeases.RESERVE + 1, posts)
+        }
+
+    @Test
+    fun `leaving the front says stop and offline, and coming back says online again but not typing`() =
+        runTest {
+            val sent = mutableListOf<String>()
+            val leases =
+                CordnLiveLeases(backgroundScope) { _, state ->
+                    sent += state.state
+                    true
+                }
+            leases.holdPresence(gid)
+            leases.typed(gid, nonEmpty = true)
+            runCurrent()
+            assertEquals(listOf("online", "start"), sent)
+
+            leases.setForeground(false)
+            runCurrent()
+            assertEquals(setOf("stop", "offline"), sent.drop(2).toSet())
+            assertEquals(setOf(gid), leases.presenceHeld(), "presence waits for the app to come back")
+
+            // Nothing in the background: no renewal, no typing.
+            leases.typed(gid, nonEmpty = true)
+            advanceTimeBy(CordnLiveLeases.PRESENCE_RENEW_MS * 3)
+            runCurrent()
+            assertEquals(4, sent.size, "nothing while out of front: $sent")
+
+            leases.setForeground(true)
+            runCurrent()
+            assertEquals("online", sent.last())
+            assertEquals(5, sent.size, "typing is not resumed: $sent")
+        }
+
+    @Test
+    fun `presence goes out in rounds, one post every 300 ms`() =
+        runTest {
+            val at = mutableListOf<Long>()
+            val leases =
+                CordnLiveLeases(backgroundScope, now = { testScheduler.currentTime }) { _, _ ->
+                    at += testScheduler.currentTime
+                    true
+                }
+            repeat(5) { leases.holdPresence("g$it") }
+            runCurrent()
+            assertEquals(1, at.size, "one at a time, not a burst")
+            advanceTimeBy(CordnLiveLeases.PRESENCE_SPACING_MS * 4 + 1)
+            runCurrent()
+            assertEquals(listOf(0L, 300L, 600L, 900L, 1200L), at)
+            // The renewals keep the same spacing, every 30 s.
+            advanceTimeBy(CordnLiveLeases.PRESENCE_RENEW_MS)
+            runCurrent()
+            assertEquals(listOf(30_000L, 30_300L, 30_600L, 30_900L, 31_200L), at.drop(5))
         }
 }
