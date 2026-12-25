@@ -152,7 +152,7 @@ class CordnSessionLifecycleTest {
             val second = links.connect(account, other)
             val calls =
                 listOf(first, second).map { link ->
-                    launch { runCatching { link.coordinator.fetchMessages(mapOf(gid to null)) } }
+                    launch { val _ = runCatching { link.coordinator.fetchMessages(mapOf(gid to null)) } }
                 }
             runCurrent()
             assertEquals(2, pool.listeners.size)

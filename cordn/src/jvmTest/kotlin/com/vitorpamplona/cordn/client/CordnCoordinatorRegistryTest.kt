@@ -310,7 +310,7 @@ class CordnCoordinatorRegistryTest : CordnTransportHarness() {
             val registry = registry(InfoFactory(null, blowUp = true))
             val session = driving { registry.session(config) }
 
-            runCatching { driving { session.serverInfo() } }
+            val _ = runCatching { driving { session.serverInfo() } }
 
             assertEquals(1, session.health.state.value.consecutiveFailures)
             assertEquals("coordinator unreachable", session.health.state.value.lastFailure)

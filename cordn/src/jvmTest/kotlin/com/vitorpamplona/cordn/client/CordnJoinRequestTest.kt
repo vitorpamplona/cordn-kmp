@@ -191,7 +191,7 @@ class CordnJoinRequestTest {
             alicesView.failNext = 1
             aliceManager.declineJoinRequest(request) // the ack is queued for the next take
             alicesView.failNext = 1
-            runCatching { aliceManager.pendingJoinRequests() } // fails: the ack must not go with it
+            val _ = runCatching { aliceManager.pendingJoinRequests() } // fails: the ack must not go with it
 
             assertTrue(aliceManager.pendingJoinRequests().none { it.at == request.at }, "the decline was lost and the request came back")
         }

@@ -131,5 +131,5 @@ object SealedPayload {
             .formerExporterSecrets()
             .entries
             .sortedByDescending { it.key }
-            .map { (epoch, exporter) -> epoch to CordnGroupPolicy.PAYLOAD_EXPORTER.let { KeySchedule.mlsExporter(exporter, it.label, it.context, it.length) } }
+            .map { (epoch, exporter) -> epoch to CordnGroupPolicy.PAYLOAD_EXPORTER.let { KeySchedule.mlsExporter(exporter, it.label, it.context, it.length, group.cipherSuite) } }
 }
