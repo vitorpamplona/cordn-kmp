@@ -190,6 +190,9 @@ class CordnLiveLeases(
         }
     }
 
+    /** Whether these leases take the app to be in front ([setForeground]); applied in order with the other commands. */
+    fun isForeground(): Boolean = foreground
+
     /** The chats whose presence is held, for a replacement to take over ([close]). */
     fun presenceHeld(): Set<String> = presenceWanted.toSet()
 

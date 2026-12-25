@@ -219,6 +219,7 @@ class CordnLiveLeasesTest {
 
             leases.setForeground(false)
             runCurrent()
+            assertEquals(false, leases.isForeground())
             assertEquals(setOf("stop", "offline"), sent.drop(2).toSet())
             assertEquals(setOf(gid), leases.presenceHeld(), "presence waits for the app to come back")
 
