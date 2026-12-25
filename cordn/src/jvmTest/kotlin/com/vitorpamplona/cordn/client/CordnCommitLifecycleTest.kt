@@ -145,11 +145,11 @@ class CordnCommitLifecycleTest {
             val g = aliceAndBob()
             val mediaKeyAtOne = CordnMediaEncryption.mediaKey(g.bob.group(gid)!!)
 
-            // Alice renames; Bob has not caught up and sends at epoch 1. The
-            // coordinator sequences his message after her Commit.
-            g.alice.updateGroupMetadata(gid) { it.copy(name = "renamed") }
-            assertEquals(2L, g.alice.group(gid)!!.epoch)
+            // Bob reads to the end and seals at epoch 1; Alice's rename lands while his post is
+            // on its way, so the coordinator sequences his message after her Commit.
+            g.bobCoordinator.beforeNextPost = { g.alice.updateGroupMetadata(gid) { it.copy(name = "renamed") } }
             g.bob.send(gid, "lagging")
+            assertEquals(2L, g.alice.group(gid)!!.epoch)
 
             val delivered = mutableListOf<CordnGroupManager.Delivery>()
             g.alice.catchUp { delivered += it }
@@ -167,7 +167,7 @@ class CordnCommitLifecycleTest {
     fun `a former-epoch read is not proof of being current`() =
         runTest {
             val g = aliceAndBob()
-            g.alice.updateGroupMetadata(gid) { it.copy(name = "renamed") }
+            g.bobCoordinator.beforeNextPost = { g.alice.updateGroupMetadata(gid) { it.copy(name = "renamed") } }
             g.bob.send(gid, "lagging")
             // Something no key of Alice's opens: the mark goes up.
             g.coordinator.inject(gid, Base64.encode(ByteArray(64) { 7 }))

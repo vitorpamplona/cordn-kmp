@@ -32,6 +32,7 @@ import com.vitorpamplona.cordn.spec00Coordinator.PublishedKeyPackage
 import com.vitorpamplona.cordn.spec00Coordinator.TakenKeyPackage
 import com.vitorpamplona.quartz.nip01Core.core.Event
 import com.vitorpamplona.quartz.nip01Core.core.HexKey
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 
 /**
@@ -140,6 +141,12 @@ class FakeCoordinator(
 
     /** Virtual milliseconds every `msg_post` takes, so concurrent callers interleave. */
     var postDelayMs = 0L
+
+    /** Virtual milliseconds every `msg_fetch_many` takes: a coordinator slow to answer. */
+    var fetchDelayMs = 0L
+
+    /** Keeps the next `msg_sub_many` open after its replay until this completes, as a live stream stays open. */
+    var holdSubscription: CompletableDeferred<Unit>? = null
 
     /** How many messages one `msg_fetch_many` returns at most, as a real coordinator pages. */
     var pageSize = Int.MAX_VALUE
@@ -286,6 +293,7 @@ class FakeCoordinator(
 
     override suspend fun fetchMessages(cursors: Map<String, Long?>): List<GroupMessage> {
         record("msg_fetch_many")
+        if (fetchDelayMs > 0) delay(fetchDelayMs)
         return cursors.entries
             .flatMap { (gid, after) -> streams[gid].orEmpty().filter { it.cursor > (after ?: 0L) } }
             .sortedBy { it.cursor }
@@ -299,5 +307,9 @@ class FakeCoordinator(
     ) {
         record("msg_sub_many")
         fetchMessages(cursors).forEach(onMessage)
+        holdSubscription?.let {
+            holdSubscription = null
+            it.await()
+        }
     }
 }

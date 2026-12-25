@@ -64,6 +64,7 @@ import com.vitorpamplona.quartz.utils.concurrent.ConcurrentMap
 import com.vitorpamplona.quartz.utils.concurrent.PlatformLock
 import com.vitorpamplona.quartz.utils.concurrent.withLock
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -73,6 +74,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlin.concurrent.Volatile
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.io.encoding.Base64
@@ -1102,6 +1104,51 @@ class CordnGroupManager(
         slot.dirty = true
     }
 
+    /** The groups the open [subscribe] stream covers, empty while none is open. */
+    @Volatile
+    private var streamGids: Set<String> = emptySet()
+
+    /** When ([clock]) the open stream last handed a record on, ingested. */
+    @Volatile
+    private var streamDeliveredAt: Long = Long.MIN_VALUE
+
+    /**
+     * Whether [gid]'s live stream is open and delivered within [LIVE_WINDOW_SECONDS], which is
+     * the only case a send skips its catch-up (Staircase's `WatchDriver.isLive`). Counted when a
+     * record is ingested, not when it arrives: one still queued means we are not current.
+     */
+    fun isLive(gid: String): Boolean = gid in streamGids && clock() - streamDeliveredAt < LIVE_WINDOW_SECONDS
+
+    /**
+     * Reads [gid] to its end before a send seals, unless [isLive]. Runs under [gid]'s lock.
+     *
+     * Sealing at the last epoch this device read loses the message for whoever joined since,
+     * so a catch-up that fails or does not answer within [SEND_CATCH_UP_MS] sends nothing
+     * ([CordnGroupException.Reason.CATCH_UP_FAILED]), as Staircase's `sendLocked` does, and a
+     * group that has failed to open [SEND_BEHIND_RUN] payloads in a row holds its sends
+     * ([CordnGroupException.Reason.BEHIND]). A one-shot client is never live, so it always reads.
+     */
+    private suspend fun catchUpBeforeSend(gid: String) {
+        if (!isLive(gid)) {
+            try {
+                withTimeout(SEND_CATCH_UP_MS) { readToTheEnd(gid) }
+            } catch (e: TimeoutCancellationException) {
+                throw CordnGroupException("$gid did not answer a catch-up within ${SEND_CATCH_UP_MS}ms, so nothing was sent", CordnGroupException.Reason.CATCH_UP_FAILED, e)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                throw CordnGroupException("$gid could not be read to its end, so nothing was sent: ${e.message}", CordnGroupException.Reason.CATCH_UP_FAILED, e)
+            }
+        }
+        val unopenable = sync.inbox(gid).unopenable
+        if (unopenable >= SEND_BEHIND_RUN) {
+            throw CordnGroupException(
+                "$gid has $unopenable payloads in a row this device could not open; it may be behind, so nothing was sent",
+                CordnGroupException.Reason.BEHIND,
+            )
+        }
+    }
+
     /** Whether [gid] has seen payloads it could not open, or Commits it could not apply, since the last one it read at its epoch. */
     fun mayBeBehind(gid: String): Boolean = groups[gid] != null && sync.inbox(gid).unopenable > 0
 
@@ -1516,6 +1563,12 @@ class CordnGroupManager(
      * guessed one would put your own message in the wrong place until the
      * echo corrected it.
      *
+     * It reads the group to its end first unless its live stream just proved it current
+     * ([isLive]), and sends nothing when that read fails or times out
+     * ([CordnGroupException.Reason.CATCH_UP_FAILED]) or the group looks behind
+     * ([CordnGroupException.Reason.BEHIND]): sealed at an epoch the others have left, a message
+     * is unreadable to everyone who joined since. A post the coordinator refused is not retried.
+     *
      * The ratchet step that sealed it is saved **before** the post: a restart that had not
      * saved it would seal the next message under the same key and nonce. After a successful
      * post nothing throws: the message is out, and a failed save of its record is retried by the
@@ -1528,6 +1581,9 @@ class CordnGroupManager(
         tags: Array<Array<String>> = emptyArray(),
     ): CordnDeliveredMessage =
         withGroup(gid) {
+            requireSlot(gid)
+            catchUpBeforeSend(gid)
+            // The catch-up may have applied our removal.
             val slot = requireSlot(gid)
             val envelope =
                 CordnEnvelope.build(
@@ -1587,11 +1643,16 @@ class CordnGroupManager(
     ) {
         val gids = gidList()
         if (gids.isEmpty()) return
+        streamGids = gids.toSet()
         try {
             call {
-                sync.subscribe(gids, timeoutMs, guard = { gid, deliver -> withGroup(gid) { deliver() } }) { gid, ingestion -> ingest(gid, ingestion, onDelivery) }
+                sync.subscribe(gids, timeoutMs, guard = { gid, deliver -> withGroup(gid) { deliver() } }) { gid, ingestion ->
+                    ingest(gid, ingestion, onDelivery)
+                    streamDeliveredAt = clock()
+                }
             }
         } finally {
+            streamGids = emptySet()
             // finally, not after: a subscription normally ends by timing out or
             // being cancelled, and those are the cases with progress to keep.
             //
@@ -2200,6 +2261,23 @@ class CordnGroupManager(
     companion object {
         private const val TAG = "CordnGroupManager"
 
+        /**
+         * How long after its stream last delivered a group counts as current, so a send may skip
+         * its catch-up. Short on purpose (Staircase's `liveWindow` is 5 s): an open but quiet
+         * stream is no evidence that nothing is pending for us.
+         */
+        const val LIVE_WINDOW_SECONDS = 5L
+
+        /** How long a send waits for its catch-up before it gives up and sends nothing (Staircase's `SEND_CATCH_UP`). */
+        const val SEND_CATCH_UP_MS = 10_000L
+
+        /**
+         * Payloads in a row this device could not open before a send holds. Two, as Staircase's
+         * `STALE_SEND_RUN`: one is usually a sender a step behind, two say it is us. A Commit
+         * holds from the first ([prepareToCommit]).
+         */
+        const val SEND_BEHIND_RUN = 2
+
         /** `spec/02.md` §6: a cordn chat message is a NIP-C7 kind 9. */
         const val CHAT_KIND = 9
 
@@ -2309,6 +2387,13 @@ class CordnGroupException(
          * that.
          */
         COMMIT_UNCONFIRMED,
+
+        /**
+         * A send could not read the group to its end first (the coordinator failed or did not
+         * answer in time), so nothing was sealed or sent: sealing at an epoch the others may
+         * have left loses the message for whoever joined since. Retryable.
+         */
+        CATCH_UP_FAILED,
 
         /** Anything with no better wording than the message itself. */
         OTHER,
