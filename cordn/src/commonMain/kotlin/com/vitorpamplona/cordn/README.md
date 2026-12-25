@@ -89,6 +89,30 @@ one it produced itself. It surfaces as `DecapError: The algorithm is not
 supported` deep inside HPKE and looks exactly like a wire-format mismatch. The
 script pins `node --experimental-strip-types`.
 
+### Staircase, the second reference implementation
+
+**Staircase** (<https://code.relay.tools/opensauce/staircase>, MIT) is also tested live, as a
+second reference implementation beside cordn-web, at commit **`7591d138`**: Amethyst's
+`cli/tests/cordn/staircase-interop.sh` builds that commit's web app, points it at a local relay
+and coordinator, and puts two Staircase accounts and `amy` (this library) in the same groups.
+Everything below passes both ways where both clients can do it. What it holds us to:
+
+- **Share links carry `?m=`** (`client/CordnShareMetadata`): base64url JSON `{"name", "icon"?}`
+  after the reference, in the code (`cordn1…?m=…`) and in Staircase's link
+  (`https://staircase.chat/app/#cordn1…?m=…`). `client/CordnLinkInspection` reads both; the far end
+  names the group from it before anyone has joined. Cosmetic: the group's own metadata wins once
+  joined.
+- **The account identity proof** (`groups/CordnAccountIdentityProof`): component **`0x8009`** of
+  each leaf's `app_data_dictionary`, Marmot's identity proof v2 as Staircase carries it into cordn.
+  Staircase writes it in every leaf and marks a member without one "key not confirmed";
+  `CordnGroupManager.confirmedMembers` says the same thing for each member. Nothing is refused on
+  its account.
+- **Forgetting a group** (`CordnGroupManager.forgetGroup`): deletes the group from this device,
+  after an optional goodbye sent as a normal message, as Staircase's "delete from this device"
+  does. cordn has no self-removal, so the account stays a member and nothing is committed.
+- Polls and votes (kinds 1068 and 1018), admin changes read by their committer, join requests
+  answered by an admin, and Staircase's forwards (a plain kind 9 in the other group).
+
 ### App events
 
 The layer above MLS — what members send inside a group — has its own vectors, in both
