@@ -97,10 +97,25 @@ data class CordnOutboxEntry(
     /** The coordinator refused it: not retried by itself. */
     val rejected: Boolean = false,
     val sealed: List<String> = emptyList(),
+    /**
+     * The epoch the attachment in [tags] was encrypted for, or null for a message with none. Its
+     * key is that epoch's (`encrypted-media.md` §7), so the message goes only at that epoch: the
+     * file is uploaded once and never again by the queue, and a message whose epoch is gone
+     * fails as [attachmentExpired] rather than reach everyone as a file nobody can open.
+     */
+    val sealedForEpoch: Long? = null,
 ) {
+    /** It failed because the group moved past the epoch its attachment was sealed for: attach it again. */
+    val attachmentExpired: Boolean get() = state == CordnOutboxState.FAILED && error == ATTACHMENT_EXPIRED
+
     val tagArray: Array<Array<String>> get() = tags.map { it.toTypedArray() }.toTypedArray()
 
     fun envelope(pubKey: HexKey): CordnEnvelope = CordnEnvelope.build(pubKey, createdAt, kind, tagArray, content)
+
+    companion object {
+        /** [error] of an attachment whose epoch moved on while it waited. */
+        const val ATTACHMENT_EXPIRED = "attachment-epoch-gone"
+    }
 }
 
 /** Where a [CordnOutbox] keeps its messages. **Implementations MUST encrypt at rest**: it is plaintext about to be sent. */
@@ -126,7 +141,7 @@ class InMemoryCordnOutboxStore : CordnOutboxStore {
  * ever added in a new [VERSION], and every version written is read.
  *
  * ```
- * version: u16 = 1
+ * version: u16 = 2 (1 has no sealed_for_epoch)
  * entries: opaque4 of {
  *   id: opaque2, gid: opaque2, kind: u32, content: opaque4,
  *   tags: opaque4 of (opaque4 of opaque2),
@@ -134,6 +149,7 @@ class InMemoryCordnOutboxStore : CordnOutboxStore {
  *   state: u8 (CordnOutboxState ordinal), held: u8 (0 none, 1 + CordnHeldReason ordinal),
  *   error: opaque2, rejected: u8,
  *   sealed: opaque4 of opaque4,
+ *   sealed_for_epoch: u8 (0 none, 1 then u64),      // version 2
  * }
  * ```
  *
@@ -141,11 +157,19 @@ class InMemoryCordnOutboxStore : CordnOutboxStore {
  * half-read queue that could send a message twice.
  */
 object CordnOutboxCodec {
-    const val VERSION = 1
+    const val VERSION = 2
 
-    fun encode(entries: List<CordnOutboxEntry>): ByteArray {
+    fun encode(entries: List<CordnOutboxEntry>): ByteArray = encode(entries, VERSION)
+
+    /** The first version's bytes, as an older app wrote them, for the tests that read them. */
+    internal fun encodeVersion1(entries: List<CordnOutboxEntry>): ByteArray = encode(entries, 1)
+
+    private fun encode(
+        entries: List<CordnOutboxEntry>,
+        version: Int,
+    ): ByteArray {
         val writer = TlsWriter()
-        writer.putUint16(VERSION)
+        writer.putUint16(version)
         val list = TlsWriter()
         entries.forEach { e ->
             list.putOpaque2(e.id.encodeToByteArray())
@@ -168,6 +192,15 @@ object CordnOutboxCodec {
             val sealed = TlsWriter()
             e.sealed.forEach { sealed.putOpaque4(it.encodeToByteArray()) }
             list.putOpaque4(sealed.toByteArray())
+            if (version >= 2) {
+                val epoch = e.sealedForEpoch
+                if (epoch == null) {
+                    list.putUint8(0)
+                } else {
+                    list.putUint8(1)
+                    list.putUint64(epoch)
+                }
+            }
         }
         writer.putOpaque4(list.toByteArray())
         return writer.toByteArray()
@@ -176,7 +209,8 @@ object CordnOutboxCodec {
     fun decode(bytes: ByteArray): List<CordnOutboxEntry> =
         try {
             val reader = TlsReader(bytes)
-            if (reader.readUint16() != VERSION) {
+            val version = reader.readUint16()
+            if (version != 1 && version != 2) {
                 emptyList()
             } else {
                 val list = TlsReader(reader.readOpaque4())
@@ -203,7 +237,8 @@ object CordnOutboxCodec {
                     val sealedReader = TlsReader(list.readOpaque4())
                     val sealed = mutableListOf<String>()
                     while (sealedReader.hasRemaining) sealed += sealedReader.readOpaque4().decodeToString()
-                    out += CordnOutboxEntry(id, gid, kind, content, tags, createdAt, envelopeId, state, held, error, rejected, sealed)
+                    val sealedForEpoch = if (version >= 2 && list.readUint8() == 1) list.readUint64() else null
+                    out += CordnOutboxEntry(id, gid, kind, content, tags, createdAt, envelopeId, state, held, error, rejected, sealed, sealedForEpoch)
                 }
                 out
             }
@@ -299,6 +334,8 @@ class CordnOutbox(
         kind: Int,
         content: String,
         tags: Array<Array<String>> = emptyArray(),
+        /** For a message carrying an attachment: the epoch its file was encrypted for ([CordnOutboxEntry.sealedForEpoch]). */
+        sealedForEpoch: Long? = null,
     ): CordnOutboxEntry {
         val createdAt = clock()
         val entry =
@@ -310,6 +347,7 @@ class CordnOutbox(
                 tags = tags.map { it.toList() },
                 createdAt = createdAt,
                 envelopeId = CordnEnvelope.build(accountPubKey, createdAt, kind, tags, content).id,
+                sealedForEpoch = sealedForEpoch,
             )
         _entries.update { it + entry }
         save()
@@ -453,7 +491,7 @@ class CordnOutbox(
         var sealedNow = false
         return try {
             val sent =
-                m.send(entry.gid, entry.content, entry.kind, entry.tagArray, createdAt = entry.createdAt) { s ->
+                m.send(entry.gid, entry.content, entry.kind, entry.tagArray, createdAt = entry.createdAt, sealAtEpoch = entry.sealedForEpoch) { s ->
                     sealedNow = true
                     // Durable before the post: the only way to settle a lost answer after a restart.
                     change(entry.id) { it.copy(sealed = it.sealed + s.sealedBase64) }
@@ -465,6 +503,7 @@ class CordnOutbox(
             when {
                 e.reason == CordnGroupException.Reason.CATCH_UP_FAILED -> hold(entry, CordnHeldReason.CATCH_UP_FAILED)
                 e.reason == CordnGroupException.Reason.BEHIND -> hold(entry, CordnHeldReason.BEHIND)
+                e.reason == CordnGroupException.Reason.EPOCH_MOVED -> fail(entry, CordnOutboxEntry.ATTACHMENT_EXPIRED, rejected = false)
                 m.isClosed || manager() !== m -> hold(entry, CordnHeldReason.OFFLINE)
                 sealedNow -> inDoubt(entry, e)
                 else -> fail(entry, e.message, rejected = false)

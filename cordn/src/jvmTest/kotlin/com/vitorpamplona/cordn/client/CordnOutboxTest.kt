@@ -44,6 +44,7 @@ class CordnOutboxTest {
     private val coordinatorKey = "cc".repeat(32)
     private val alice = NostrSignerInternal(KeyPair())
     private val bob = NostrSignerInternal(KeyPair())
+    private val carol = NostrSignerInternal(KeyPair())
     private val config = CoordinatorConfig(coordinatorKey, listOf(RelayUrlNormalizer.normalizeOrNull("wss://relay.example.com")!!), origin = CoordinatorConfig.Origin.DEFAULT)
     private var now = 1_757_000_000L
 
@@ -282,5 +283,67 @@ class CordnOutboxTest {
         assertEquals(listOf(entry), CordnOutboxCodec.decode(CordnOutboxCodec.encode(listOf(entry))))
         val bytes = CordnOutboxCodec.encode(listOf(entry)).also { it[1] = 9 }
         assertEquals(emptyList(), CordnOutboxCodec.decode(bytes))
+    }
+
+    @Test
+    fun `a held attachment goes at the epoch its file was sealed for, with the same tags`() =
+        runTest {
+            val m = aliceAndBob()
+            val box = outbox(backgroundScope, m.bob)
+            val epoch = m.bob.group(gid)!!.epoch
+            val imeta = listOf("imeta", "url http://127.0.0.1:9/blob", "m image/png")
+            m.bobView.failNext = 1
+            val entry = box.enqueue(gid, CordnGroupManager.CHAT_KIND, "a photo", arrayOf(imeta.toTypedArray()), sealedForEpoch = epoch)
+            box.drain()
+            assertEquals(CordnOutboxState.HELD, box.entriesOf(gid).single().state)
+            assertEquals(epoch, box.entriesOf(gid).single().sealedForEpoch)
+
+            box.releaseHeld(gid)
+            box.drain()
+            val read = aliceReads(m).single()
+            assertEquals(entry.envelopeId, read.envelope.id)
+            assertEquals(
+                imeta,
+                read.envelope.tags
+                    .single()
+                    .toList(),
+                "the file's tag as queued: nothing re-uploaded",
+            )
+        }
+
+    @Test
+    fun `an attachment whose epoch moved on while it waited fails, and says so, rather than going unreadable`() =
+        runTest {
+            val m = aliceAndBob()
+            val carolBundle = seed(m.coordinator, carol)
+            val box = outbox(backgroundScope, m.bob)
+            val epoch = m.bob.group(gid)!!.epoch
+            m.bobView.failNext = 1
+            box.enqueue(gid, CordnGroupManager.CHAT_KIND, "a photo", arrayOf(arrayOf("imeta", "url http://127.0.0.1:9/blob")), sealedForEpoch = epoch)
+            box.drain()
+            assertEquals(CordnOutboxState.HELD, box.entriesOf(gid).single().state)
+            check(carolBundle.keyPackage.toTlsBytes().isNotEmpty())
+
+            // Alice adds Carol while Bob's photo waits: its file key was the old epoch's.
+            m.alice.invite(gid, carol.pubKey)
+            val postsBefore = m.bobView.calls.count { it == "msg_post" }
+            box.releaseHeld(gid)
+            box.drain()
+
+            val failed = box.entriesOf(gid).single()
+            assertEquals(CordnOutboxState.FAILED, failed.state)
+            assertTrue(failed.attachmentExpired, "the chat can say to attach it again: $failed")
+            assertTrue(!failed.rejected)
+            assertEquals(postsBefore, m.bobView.calls.count { it == "msg_post" }, "nothing posted that nobody could open")
+            assertTrue(m.bob.group(gid)!!.epoch > epoch)
+        }
+
+    @Test
+    fun `the codec keeps the epoch an attachment was sealed for, and still reads the first version`() {
+        val entry =
+            CordnOutboxEntry("id2", gid, 9, "", listOf(listOf("imeta", "url x")), 1_757_000_124L, "ee".repeat(32), sealedForEpoch = 7)
+        assertEquals(listOf(entry), CordnOutboxCodec.decode(CordnOutboxCodec.encode(listOf(entry))))
+        val v1 = CordnOutboxCodec.encodeVersion1(listOf(entry.copy(sealedForEpoch = null)))
+        assertEquals(listOf(entry.copy(sealedForEpoch = null)), CordnOutboxCodec.decode(v1))
     }
 }

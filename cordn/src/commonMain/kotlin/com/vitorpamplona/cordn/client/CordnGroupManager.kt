@@ -1741,6 +1741,16 @@ class CordnGroupManager(
         tags: Array<Array<String>> = emptyArray(),
     ): CordnDeliveredMessage = send(gid, content, kind, tags, createdAt = null, onSealed = null)
 
+    /** [send] for a queue, without an epoch to keep: the five-argument form older callers use. */
+    suspend fun send(
+        gid: String,
+        content: String,
+        kind: Int,
+        tags: Array<Array<String>>,
+        createdAt: Long?,
+        onSealed: (suspend (CordnSealedSend) -> Unit)?,
+    ): CordnDeliveredMessage = send(gid, content, kind, tags, createdAt, sealAtEpoch = null, onSealed)
+
     /**
      * [send], for a queue that may send one message more than once ([CordnOutbox]).
      *
@@ -1749,6 +1759,11 @@ class CordnGroupManager(
      * the message is sealed and saved and before it is posted, with the bytes that will travel:
      * the only way to tell later whether a post whose answer was lost did land
      * ([expectOwnMessage]). A throw from it sends nothing.
+     *
+     * [sealAtEpoch], for a message whose attachment was encrypted under one epoch's key: it is
+     * sealed only at that epoch, and once the catch-up has moved the group past it nothing is
+     * sent and [CordnGroupException.Reason.EPOCH_MOVED] is thrown, since every reader would
+     * derive the file's key from the newer epoch and fail to open it.
      */
     suspend fun send(
         gid: String,
@@ -1756,6 +1771,7 @@ class CordnGroupManager(
         kind: Int,
         tags: Array<Array<String>>,
         createdAt: Long?,
+        sealAtEpoch: Long?,
         onSealed: (suspend (CordnSealedSend) -> Unit)?,
     ): CordnDeliveredMessage =
         withGroup(gid) {
@@ -1764,6 +1780,12 @@ class CordnGroupManager(
             catchUpBeforeSend(gid)
             // The catch-up may have applied our removal.
             val slot = requireSlot(gid)
+            if (sealAtEpoch != null && slot.group.epoch != sealAtEpoch) {
+                throw CordnGroupException(
+                    "the group is at epoch ${slot.group.epoch}, past the epoch $sealAtEpoch this message's attachment was sealed for",
+                    CordnGroupException.Reason.EPOCH_MOVED,
+                )
+            }
             val envelope =
                 CordnEnvelope.build(
                     pubKey = accountPubKey,
@@ -2613,6 +2635,12 @@ class CordnGroupException(
          * have left loses the message for whoever joined since. Retryable.
          */
         CATCH_UP_FAILED,
+
+        /**
+         * A message carrying an attachment was to go at the epoch its file was encrypted for, and
+         * the group has moved past it: nothing was sent. The file has to be encrypted again.
+         */
+        EPOCH_MOVED,
 
         /** Anything with no better wording than the message itself. */
         OTHER,
