@@ -107,7 +107,7 @@ class CordnManagerEdgesTest {
             assertEquals(0, cancelled.health.state.value.consecutiveFailures, "our own cancellation was counted against the coordinator")
 
             val timedOut = CordnGroupManager(alice, config, Hanging(timesOut = true), InMemoryCordnGroupStore())
-            runCatching { timedOut.pendingWelcomes({ null }) }
+            val _ = runCatching { timedOut.pendingWelcomes({ null }) }
             assertEquals(1, timedOut.health.state.value.consecutiveFailures)
         }
 }

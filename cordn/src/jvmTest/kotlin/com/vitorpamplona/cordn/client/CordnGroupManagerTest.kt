@@ -794,7 +794,7 @@ class CordnGroupManagerTest {
 
             coordinator.failNext = CoordinatorHealth.DOWN_AFTER
             repeat(CoordinatorHealth.DOWN_AFTER) {
-                runCatching { aliceManager.send(gid, "fails") }
+                val _ = runCatching { aliceManager.send(gid, "fails") }
             }
             assertTrue(aliceManager.health.state.value.isDown)
 

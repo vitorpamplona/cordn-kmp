@@ -107,7 +107,7 @@ object CordnMediaEncryption {
             mediaKey(group)
         } else {
             group.formerExporterSecrets()[epoch]?.let { exporter ->
-                CordnGroupPolicy.MEDIA_EXPORTER.let { KeySchedule.mlsExporter(exporter, it.label, it.context, it.length) }
+                CordnGroupPolicy.MEDIA_EXPORTER.let { KeySchedule.mlsExporter(exporter, it.label, it.context, it.length, group.cipherSuite) }
             }
         }
 
