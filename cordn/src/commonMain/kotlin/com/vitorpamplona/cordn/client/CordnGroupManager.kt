@@ -157,6 +157,9 @@ class CordnGroupManager(
     @Volatile
     private var closed = false
 
+    /** Whether [close] has run: a manager the registry replaced, which nothing should use. */
+    val isClosed: Boolean get() = closed
+
     /** Guards [pendingRetirements] and [pendingRequestRetirements], which every group shares. */
     private val retirementLock = PlatformLock()
 
@@ -1157,6 +1160,65 @@ class CordnGroupManager(
         }
     }
 
+    // ---- own posts in doubt -------------------------------------------------
+
+    /** Sealed bytes of our own posts whose answer was lost, by group: what [ingest] recognises. */
+    private val expectedOwn = mutableMapOf<String, MutableMap<String, CordnEnvelope>>()
+
+    /** Our own posts in doubt that the stream has since carried, by group and envelope id. */
+    private val landedOwn = mutableMapOf<String, MutableMap<HexKey, CordnDeliveredMessage>>()
+
+    /**
+     * Tells this manager that [sealedBase64], sealed from [envelope], may be on [gid]'s stream
+     * already: a post whose answer was lost, or one a run that died had made. Read off the stream,
+     * it is recorded as our own message (stored, not opened, and not counted as a payload this
+     * device could not open), and [landed] then reports it.
+     */
+    suspend fun expectOwnMessage(
+        gid: String,
+        sealedBase64: String,
+        envelope: CordnEnvelope,
+    ) = withGroup(gid) {
+        expectedOwn.getOrPut(gid) { mutableMapOf() }[sealedBase64] = envelope
+    }
+
+    /**
+     * Our message [envelopeId] in [gid], if it is known to have landed: read back off the stream
+     * after [expectOwnMessage], or already in the group's stored history.
+     */
+    suspend fun landed(
+        gid: String,
+        envelopeId: HexKey,
+    ): CordnDeliveredMessage? =
+        withGroup(gid) {
+            landedOwn[gid]?.get(envelopeId)
+                ?: groups[gid]?.pendingMessages?.firstOrNull { it.envelope.id == envelopeId }
+        } ?: store.loadMessages(gid).lastOrNull { it.envelope.id == envelopeId }
+
+    /** Forgets what [expectOwnMessage] and [landed] held for [envelopeId] once its queue entry is settled. */
+    suspend fun forgetOwnMessage(
+        gid: String,
+        envelopeId: HexKey,
+    ) = withGroup(gid) {
+        landedOwn[gid]?.remove(envelopeId)
+        expectedOwn[gid]?.values?.removeAll { it.id == envelopeId }
+    }
+
+    /**
+     * Reads [gid] to its end, within [timeoutMs]: what settles a post in doubt before it is sent
+     * again. Throws when the read fails or does not finish; a failed read proves nothing.
+     */
+    suspend fun readToEnd(
+        gid: String,
+        timeoutMs: Long = SEND_CATCH_UP_MS,
+    ) {
+        try {
+            withTimeout(timeoutMs) { withGroup(gid) { readToTheEnd(gid) } }
+        } catch (e: TimeoutCancellationException) {
+            throw CordnGroupException("$gid did not answer a catch-up within ${timeoutMs}ms", CordnGroupException.Reason.CATCH_UP_FAILED, e)
+        }
+    }
+
     // ---- live signals (draft live-signals.md) -----------------------------
 
     /**
@@ -1677,6 +1739,24 @@ class CordnGroupManager(
         content: String,
         kind: Int = CHAT_KIND,
         tags: Array<Array<String>> = emptyArray(),
+    ): CordnDeliveredMessage = send(gid, content, kind, tags, createdAt = null, onSealed = null)
+
+    /**
+     * [send], for a queue that may send one message more than once ([CordnOutbox]).
+     *
+     * [createdAt] keeps the envelope's time from the first attempt, so every attempt seals the
+     * same envelope id: a reader that already has one copy drops the next. [onSealed] runs once
+     * the message is sealed and saved and before it is posted, with the bytes that will travel:
+     * the only way to tell later whether a post whose answer was lost did land
+     * ([expectOwnMessage]). A throw from it sends nothing.
+     */
+    suspend fun send(
+        gid: String,
+        content: String,
+        kind: Int,
+        tags: Array<Array<String>>,
+        createdAt: Long?,
+        onSealed: (suspend (CordnSealedSend) -> Unit)?,
     ): CordnDeliveredMessage =
         withGroup(gid) {
             require(!CordnLiveKinds.isLive(kind)) { "kind $kind is a live signal and never travels as a stored message" }
@@ -1687,7 +1767,7 @@ class CordnGroupManager(
             val envelope =
                 CordnEnvelope.build(
                     pubKey = accountPubKey,
-                    createdAt = clock(),
+                    createdAt = createdAt ?: clock(),
                     kind = kind,
                     tags = tags,
                     content = content,
@@ -1698,8 +1778,15 @@ class CordnGroupManager(
             val mediaKey = keysOf(slot).media
             slot.dirty = true
             persist(gid)
+            onSealed?.invoke(CordnSealedSend(gid, envelope, sealed))
 
+            // Until the post answers, its echo is ours: a post whose answer is lost may still be
+            // sequenced, and the stream must not read it as a payload this device could not open.
+            // Registered here, under the group's lock, so no stream can read it first.
+            val expected = expectedOwn.getOrPut(gid) { mutableMapOf() }
+            expected[sealed] = envelope
             val posted = call { sync.postMessage(gid, sealed) }
+            expected.remove(sealed)
             // Our own message never arrives as a Delivery.Message — it comes back
             // as an Echo, which by design carries nothing — so the only place it
             // can be recorded is here, where we still hold the plaintext.
@@ -1798,6 +1885,15 @@ class CordnGroupManager(
 
             is Ingestion.Process -> {
                 slot.dirty = true
+                // A post of ours whose answer was lost, back on the stream: ours, and never
+                // something this device could open (its ratchet step is spent).
+                val own = expectedOwn[gid]?.remove(ingestion.sealedBase64)
+                if (own != null) {
+                    val delivered = CordnDeliveredMessage(own, ingestion.cursor, keysOf(slot).media, ingestion.at)
+                    slot.pendingMessages.addLast(delivered)
+                    landedOwn.getOrPut(gid) { mutableMapOf() }[own.id] = delivered
+                    return emit(Delivery.Echo(gid, ingestion.cursor))
+                }
                 ingestPayload(gid, slot, ingestion.cursor, ingestion.sealedBase64, ingestion.at, emit)
             }
         }
@@ -2453,6 +2549,14 @@ class CordnGroupManager(
             }
     }
 }
+
+/** A message [CordnGroupManager.send] has sealed and is about to post: what a queue records first. */
+class CordnSealedSend(
+    val gid: String,
+    val envelope: CordnEnvelope,
+    /** The bytes that travel, by which the post is recognised on the stream if its answer is lost. */
+    val sealedBase64: String,
+)
 
 /**
  * Something went wrong that is this manager's to explain, not MLS's.

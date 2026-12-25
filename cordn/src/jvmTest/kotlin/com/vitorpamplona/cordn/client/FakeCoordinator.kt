@@ -23,6 +23,7 @@ package com.vitorpamplona.cordn.client
 import com.vitorpamplona.cordn.spec00Coordinator.AvailableKeyPackage
 import com.vitorpamplona.cordn.spec00Coordinator.ConsumedJoinRequestRef
 import com.vitorpamplona.cordn.spec00Coordinator.ConsumedWelcomeRef
+import com.vitorpamplona.cordn.spec00Coordinator.CoordinatorRefusedException
 import com.vitorpamplona.cordn.spec00Coordinator.GroupMessage
 import com.vitorpamplona.cordn.spec00Coordinator.ICoordinator
 import com.vitorpamplona.cordn.spec00Coordinator.JoinRequest
@@ -111,6 +112,9 @@ class FakeCoordinator(
 
     /** Fails the next `msg_post` without storing it: the post never landed. */
     var failNextPost = false
+
+    /** Refuses the next `msg_post` with a JSON-RPC error: the coordinator said no. */
+    var refuseNextPost = false
 
     /** Stores the next `msg_post` and then fails it: it landed, and the answer was lost. */
     var storeThenFailNextPost = false
@@ -276,6 +280,10 @@ class FakeCoordinator(
         beforeNextPost?.let {
             beforeNextPost = null
             it()
+        }
+        if (refuseNextPost) {
+            refuseNextPost = false
+            throw CoordinatorRefusedException("msg_post failed: group is read-only", -32000)
         }
         if (failNextPost) {
             failNextPost = false
