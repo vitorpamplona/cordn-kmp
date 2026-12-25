@@ -196,13 +196,22 @@ class CordnGroupSync(
                     for (message in queue) guard(message.gid) { deliver(message, onMessage) }
                 }
             try {
-                client.subscribeMessages(
-                    cursors = gids.associateWith { inbox(it).cursor.afterOrNull() },
-                    timeoutMs = timeoutMs,
-                    includeLive = includeLive,
-                    // Straight on, never queued with the records: a live frame changes no state.
-                    onLive = { frame -> if (frame.gid in requested) onLive(frame) },
-                ) { message -> if (message.gid in requested) queue.trySend(message) }
+                val cursors = gids.associateWith { inbox(it).cursor.afterOrNull() }
+                val onRecord: (GroupMessage) -> Unit = { message -> if (message.gid in requested) queue.trySend(message) }
+                if (includeLive) {
+                    client.subscribeMessages(
+                        cursors = cursors,
+                        timeoutMs = timeoutMs,
+                        includeLive = true,
+                        // Straight on, never queued with the records: a live frame changes no state.
+                        onLive = { frame -> if (frame.gid in requested) onLive(frame) },
+                        onMessage = onRecord,
+                    )
+                } else {
+                    // The plain call without live signals, so a wrapper that only overrides it
+                    // (an `ICoordinator by delegate`) still sees every stream.
+                    client.subscribeMessages(cursors, timeoutMs, onRecord)
+                }
             } catch (e: Throwable) {
                 worker.cancel()
                 throw e
