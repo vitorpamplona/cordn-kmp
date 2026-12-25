@@ -45,6 +45,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.cancellation.CancellationException
 
 /** Where a queued message is. */
@@ -273,6 +274,7 @@ class CordnOutbox(
     private val manager: () -> CordnGroupManager?,
     private val clock: () -> Long = { TimeUtils.now() },
     private val backstopMs: Long = HELD_BACKSTOP_MS,
+    private val sendTimeoutMs: Long = SEND_TIMEOUT_MS,
 ) {
     private val _entries = MutableStateFlow<List<CordnOutboxEntry>>(emptyList())
 
@@ -490,13 +492,22 @@ class CordnOutbox(
         change(entry.id) { it.copy(state = CordnOutboxState.SENDING) }
         var sealedNow = false
         return try {
+            // Bounded as a whole: a transport whose answer never comes (a coordinator that was
+            // paused while the post waited) must not keep the message "sending" and the group's
+            // lock held, which stops every read of the group too.
             val sent =
-                m.send(entry.gid, entry.content, entry.kind, entry.tagArray, createdAt = entry.createdAt, sealAtEpoch = entry.sealedForEpoch) { s ->
-                    sealedNow = true
-                    // Durable before the post: the only way to settle a lost answer after a restart.
-                    change(entry.id) { it.copy(sealed = it.sealed + s.sealedBase64) }
+                withTimeoutOrNull(sendTimeoutMs) {
+                    m.send(entry.gid, entry.content, entry.kind, entry.tagArray, createdAt = entry.createdAt, sealAtEpoch = entry.sealedForEpoch) { s ->
+                        sealedNow = true
+                        // Durable before the post: the only way to settle a lost answer after a restart.
+                        change(entry.id) { it.copy(sealed = it.sealed + s.sealedBase64) }
+                    }
                 }
-            delivered(m, entry, sent)
+            when {
+                sent != null -> delivered(m, entry, sent)
+                sealedNow -> inDoubt(entry, IllegalStateException("no answer within ${sendTimeoutMs}ms"))
+                else -> hold(entry, CordnHeldReason.OFFLINE)
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: CordnGroupException) {
@@ -601,5 +612,8 @@ class CordnOutbox(
 
         /** How often held and in-doubt messages are tried again when nothing else released them (Staircase's 30 s pass). */
         const val HELD_BACKSTOP_MS = 30_000L
+
+        /** The longest one send may take, catch-up and post together, before it is in doubt (or held, if it never sealed). */
+        const val SEND_TIMEOUT_MS = 90_000L
     }
 }

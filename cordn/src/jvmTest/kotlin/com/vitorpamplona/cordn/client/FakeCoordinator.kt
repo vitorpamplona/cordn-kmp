@@ -34,6 +34,7 @@ import com.vitorpamplona.cordn.spec00Coordinator.TakenKeyPackage
 import com.vitorpamplona.quartz.nip01Core.core.Event
 import com.vitorpamplona.quartz.nip01Core.core.HexKey
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 
 /**
@@ -145,6 +146,12 @@ class FakeCoordinator(
 
     /** Virtual milliseconds every `msg_post` takes, so concurrent callers interleave. */
     var postDelayMs = 0L
+
+    /**
+     * Sequences the next `msg_post` and then never answers it: a coordinator that took the post
+     * and whose answer the transport never hands back.
+     */
+    var storeThenHangNextPost = false
 
     /** Virtual milliseconds every `msg_fetch_many` takes: a coordinator slow to answer. */
     var fetchDelayMs = 0L
@@ -297,6 +304,10 @@ class FakeCoordinator(
         if (storeThenFailNextPost) {
             storeThenFailNextPost = false
             throw IllegalStateException("msg_post timed out")
+        }
+        if (storeThenHangNextPost) {
+            storeThenHangNextPost = false
+            awaitCancellation()
         }
         // The `at` it was filed under, which a fetch reports too.
         return PostedMessage(gid, assigned, at)

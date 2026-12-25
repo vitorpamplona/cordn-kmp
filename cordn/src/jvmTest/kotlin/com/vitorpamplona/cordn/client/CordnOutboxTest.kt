@@ -184,6 +184,27 @@ class CordnOutboxTest {
         }
 
     @Test
+    fun `a post that never answers is bounded, settled by a read, and does not hold the group`() =
+        runTest {
+            val m = aliceAndBob()
+            val box = CordnOutbox(InMemoryCordnOutboxStore(), backgroundScope, bob.pubKey, { m.bob }, clock = { now }, backstopMs = 0, sendTimeoutMs = 60_000)
+            val sent = mutableListOf<CordnDeliveredMessage>()
+            box.onSent = { _, d -> sent += d }
+
+            m.bobView.storeThenHangNextPost = true
+            val entry = box.enqueue(gid, CordnGroupManager.CHAT_KIND, "the answer never came")
+            box.drain()
+
+            assertTrue(box.entriesOf(gid).isEmpty(), "settled: ${box.entriesOf(gid)}")
+            assertEquals(listOf(entry.envelopeId), sent.map { it.envelope.id })
+            assertEquals(1, m.bobView.calls.count { it == "msg_post" }, "posted once")
+            // The group's lock was let go: a second message goes.
+            box.enqueue(gid, CordnGroupManager.CHAT_KIND, "and the next one")
+            box.drain()
+            assertEquals(listOf("the answer never came", "and the next one"), aliceReads(m).map { it.envelope.content })
+        }
+
+    @Test
     fun `a post in doubt whose read fails is not sent again`() =
         runTest {
             val m = aliceAndBob()
