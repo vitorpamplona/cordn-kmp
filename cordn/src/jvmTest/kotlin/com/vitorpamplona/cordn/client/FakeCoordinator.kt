@@ -148,6 +148,9 @@ class FakeCoordinator(
     /** Keeps the next `msg_sub_many` open after its replay until this completes, as a live stream stays open. */
     var holdSubscription: CompletableDeferred<Unit>? = null
 
+    /** Holds every `tools/list` until this completes: a coordinator that never says what it has. */
+    var holdToolList: CompletableDeferred<Unit>? = null
+
     /** How many messages one `msg_fetch_many` returns at most, as a real coordinator pages. */
     var pageSize = Int.MAX_VALUE
 
@@ -311,5 +314,11 @@ class FakeCoordinator(
             holdSubscription = null
             it.await()
         }
+    }
+
+    override suspend fun supportsLiveSignals(): Boolean {
+        record("tools/list")
+        holdToolList?.await()
+        return false
     }
 }

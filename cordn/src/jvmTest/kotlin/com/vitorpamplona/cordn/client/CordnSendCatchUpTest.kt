@@ -31,6 +31,7 @@ import com.vitorpamplona.quartz.nip01Core.signers.NostrSignerInternal
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlin.io.encoding.Base64
@@ -171,5 +172,20 @@ class CordnSendCatchUpTest {
             open.complete(Unit)
             stream.join()
             assertTrue(!m.bob.isLive(gid), "a closed stream is never live")
+        }
+
+    @Test
+    fun `a coordinator that never lists its tools does not hold the stream back`() =
+        runTest {
+            val m = aliceAndBob()
+            m.bobView.holdToolList = CompletableDeferred()
+            val open = CompletableDeferred<Unit>()
+            m.bobView.holdSubscription = open
+            val stream = launch { m.bob.subscribe(60_000) { } }
+            advanceTimeBy(CordnGroupManager.LIVE_TOOLS_WAIT_MS + 1)
+            runCurrent()
+            assertTrue("msg_sub_many" in m.bobView.calls, "the stream opened without waiting for tools/list")
+            open.complete(Unit)
+            stream.join()
         }
 }

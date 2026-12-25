@@ -82,6 +82,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.concurrent.Volatile
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.io.encoding.Base64
@@ -1741,7 +1742,9 @@ class CordnGroupManager(
     ) {
         val gids = gidList()
         if (gids.isEmpty()) return
-        val live = liveSignalsSupported()
+        // A coordinator slow to list its tools must not hold the stream back: open without
+        // live signals and ask again on the next stream (an unanswered read is not remembered).
+        val live = withTimeoutOrNull(LIVE_TOOLS_WAIT_MS) { liveSignalsSupported() } ?: false
         // Each group's live keys, so a frame can be opened without waiting for its lock.
         if (live) gids.forEach { gid -> withGroup(gid) { } }
         streamGids = gids.toSet()
@@ -2376,6 +2379,9 @@ class CordnGroupManager(
          * stream is no evidence that nothing is pending for us.
          */
         const val LIVE_WINDOW_SECONDS = 5L
+
+        /** How long a stream waits to learn whether the coordinator has live signals before it opens without them. */
+        const val LIVE_TOOLS_WAIT_MS = 2_000L
 
         /** How long a send waits for its catch-up before it gives up and sends nothing (Staircase's `SEND_CATCH_UP`). */
         const val SEND_CATCH_UP_MS = 10_000L
