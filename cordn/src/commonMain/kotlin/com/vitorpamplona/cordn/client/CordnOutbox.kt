@@ -259,8 +259,12 @@ class CordnOutbox(
     suspend fun load() {
         val saved =
             runCatching { store.load() }
-                .onFailure { Log.w(TAG, "could not read the send queue", it) }
-                .getOrDefault(emptyList())
+                .onFailure {
+                    // Never overwritten by this run: a queue that cannot be read yet (a keystore
+                    // not unlocked) is still there for the next one.
+                    unreadable = true
+                    Log.w(TAG, "could not read the send queue; this run keeps its own in memory", it)
+                }.getOrDefault(emptyList())
                 .map {
                     when {
                         it.state != CordnOutboxState.SENDING -> it
@@ -312,6 +316,9 @@ class CordnOutbox(
         kick()
         return entry
     }
+
+    /** Whether anything of [gid], or of any group, waits for a release: held, or in doubt. */
+    fun hasHeld(gid: String? = null): Boolean = _entries.value.any { (it.state == CordnOutboxState.HELD || it.state == CordnOutboxState.IN_DOUBT) && (gid == null || it.gid == gid) }
 
     /** The queued messages of [gid]. */
     fun entriesOf(gid: String): List<CordnOutboxEntry> = _entries.value.filter { it.gid == gid }
@@ -540,7 +547,11 @@ class CordnOutbox(
         save()
     }
 
+    @kotlin.concurrent.Volatile
+    private var unreadable = false
+
     private suspend fun save() {
+        if (unreadable) return
         saveLock.withLock {
             runCatching { store.save(_entries.value) }.onFailure { Log.w(TAG, "could not save the send queue", it) }
         }
