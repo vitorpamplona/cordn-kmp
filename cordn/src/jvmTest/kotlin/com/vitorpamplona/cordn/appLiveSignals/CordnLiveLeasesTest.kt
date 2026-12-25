@@ -118,4 +118,88 @@ class CordnLiveLeasesTest {
             runCurrent()
             assertEquals(listOf("online", "online", "offline"), sent)
         }
+
+    @Test
+    fun `with typing off nothing is said, and turning it off stops a running lease`() =
+        runTest {
+            val sent = mutableListOf<String>()
+            val leases =
+                CordnLiveLeases(backgroundScope) { _, state ->
+                    sent += state.state
+                    true
+                }
+            leases.typed(gid, nonEmpty = true)
+            runCurrent()
+            leases.setShowTyping(false)
+            runCurrent()
+            assertEquals(listOf("start", "stop"), sent)
+
+            leases.typed(gid, nonEmpty = true)
+            advanceTimeBy(CordnLiveLeases.TYPING_RENEW_MS * 2)
+            runCurrent()
+            assertEquals(listOf("start", "stop"), sent, "nothing while off")
+        }
+
+    @Test
+    fun `with presence off nothing is said, and turning it back on says online again`() =
+        runTest {
+            val sent = mutableListOf<String>()
+            val leases =
+                CordnLiveLeases(backgroundScope) { _, state ->
+                    sent += state.state
+                    true
+                }
+            leases.setShowOnline(false)
+            leases.holdPresence(gid)
+            advanceTimeBy(CordnLiveLeases.PRESENCE_RENEW_MS * 2)
+            runCurrent()
+            assertEquals(emptyList(), sent, "nothing while off")
+
+            leases.setShowOnline(true)
+            runCurrent()
+            assertEquals(listOf("online"), sent)
+            leases.setShowOnline(false)
+            runCurrent()
+            assertEquals(listOf("online", "offline"), sent)
+        }
+
+    @Test
+    fun `closed leases say their closing states and post nothing after`() =
+        runTest {
+            val sent = mutableListOf<String>()
+            val leases =
+                CordnLiveLeases(backgroundScope) { _, state ->
+                    sent += state.state
+                    true
+                }
+            leases.holdPresence(gid)
+            runCurrent()
+            leases.close()
+            runCurrent()
+            assertEquals(listOf("online", "offline"), sent)
+            assertEquals(setOf(gid), leases.presenceHeld(), "what a replacement takes over")
+            advanceTimeBy(CordnLiveLeases.PRESENCE_RENEW_MS * 3)
+            leases.typed(gid, nonEmpty = true)
+            runCurrent()
+            assertEquals(listOf("online", "offline"), sent, "nothing after close")
+        }
+
+    @Test
+    fun `the budget skips signals past sixty a minute and keeps room for closing states`() =
+        runTest {
+            var posts = 0
+            val leases =
+                CordnLiveLeases(backgroundScope, now = { testScheduler.currentTime }) { _, _ ->
+                    posts++
+                    true
+                }
+            // Forty chats at once: presence stops at the burst less the reserve.
+            repeat(40) { leases.holdPresence("g$it") }
+            runCurrent()
+            assertEquals(CordnLiveLeases.BURST - CordnLiveLeases.RESERVE, posts)
+            // Typing still finds room.
+            leases.typed("g0", nonEmpty = true)
+            runCurrent()
+            assertEquals(CordnLiveLeases.BURST - CordnLiveLeases.RESERVE + 1, posts)
+        }
 }

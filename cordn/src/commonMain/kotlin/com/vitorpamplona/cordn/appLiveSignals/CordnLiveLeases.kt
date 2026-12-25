@@ -20,6 +20,8 @@
  */
 package com.vitorpamplona.cordn.appLiveSignals
 
+import com.vitorpamplona.quartz.utils.Log
+import com.vitorpamplona.quartz.utils.TimeUtils
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -47,9 +49,18 @@ import kotlinx.coroutines.withTimeoutOrNull
  * - A closing state follows its opening one however fast the lease is given back: the posts of
  *   one lease go one at a time, and the closing one is sent only if the opening one went out.
  * - [send] is best effort: a signal that could not go is forgotten, and the next renewal says it.
+ * - **Privacy.** [setShowTyping] and [setShowOnline] off send nothing of that kind and close a
+ *   lease that is running (Staircase's "Show when I'm typing/online"). The screens hide others'
+ *   signals too, which is the app's to do.
+ * - **Budget** (Staircase's, `docs/live-signals.md` "The budget"): at most [PER_MINUTE] posts a
+ *   minute and [BURST] at once; presence leaves the last [RESERVE] to typing; a closing state may
+ *   take the bucket [RESERVE] below empty so it is the last to be skipped. A skipped signal is
+ *   forgotten, never queued.
  */
 class CordnLiveLeases(
     private val scope: CoroutineScope,
+    /** Unix ms, for the budget. */
+    private val now: () -> Long = { TimeUtils.nowMillis() },
     private val send: suspend (gid: String, state: CordnLiveState) -> Boolean,
 ) {
     private inner class Lease(
@@ -67,6 +78,11 @@ class CordnLiveLeases(
             posts.withLock {
                 val opening = state == CordnLiveState.Typing(true) || state == CordnLiveState.Presence(true)
                 if (!opening && !open) return
+                if (closed && opening) return
+                if (!spend(opening, presence = state is CordnLiveState.Presence)) {
+                    Log.d(TAG) { "live ${state.state} in ${gid.take(8)} skipped: over the budget" }
+                    return
+                }
                 val went = runCatching { send(gid, state) }.getOrDefault(false)
                 if (opening && went) open = true
                 if (!opening) open = false
@@ -83,12 +99,88 @@ class CordnLiveLeases(
         scope.launch { for (command in commands) command() }
     }
 
+    @kotlin.concurrent.Volatile
+    private var closed = false
+
+    @kotlin.concurrent.Volatile
+    private var showTyping = true
+
+    @kotlin.concurrent.Volatile
+    private var showOnline = true
+
+    /** The chats whose presence the screens hold, said or not (off, or closed). */
+    private val presenceWanted = mutableSetOf<String>()
+
+    // ---- the budget ----
+    private var tokens = BURST.toDouble()
+    private var refilledAt = Long.MIN_VALUE
+    private val bucket = Mutex()
+
+    private suspend fun spend(
+        opening: Boolean,
+        presence: Boolean,
+    ): Boolean =
+        bucket.withLock {
+            val t = now()
+            if (refilledAt == Long.MIN_VALUE) refilledAt = t
+            tokens = minOf(BURST.toDouble(), tokens + (t - refilledAt) * PER_MINUTE / 60_000.0)
+            refilledAt = t
+            val floor =
+                when {
+                    !opening -> -RESERVE.toDouble()
+                    presence -> RESERVE.toDouble()
+                    else -> 0.0
+                }
+            if (tokens - 1 < floor) {
+                false
+            } else {
+                tokens -= 1
+                true
+            }
+        }
+
+    /** "Show when I'm typing": off says `stop` where `start` was said, and nothing more until on. */
+    fun setShowTyping(enabled: Boolean) {
+        commands.trySend {
+            showTyping = enabled
+            if (!enabled) typing.keys.toList().forEach { close(typing.remove(it), CordnLiveState.Typing(false)) }
+        }
+    }
+
+    /** "Show when I'm online": off says `offline` where `online` was said; on says `online` again in the chats held. */
+    fun setShowOnline(enabled: Boolean) {
+        commands.trySend {
+            showOnline = enabled
+            if (enabled) {
+                presenceWanted.toList().forEach { startPresence(it) }
+            } else {
+                presence.keys.toList().forEach { close(presence.remove(it), CordnLiveState.Presence(false)) }
+            }
+        }
+    }
+
+    /** The chats whose presence is held, for a replacement to take over ([close]). */
+    fun presenceHeld(): Set<String> = presenceWanted.toSet()
+
+    /**
+     * Gives every lease back, saying its closing state, and sends nothing after: the manager this
+     * posted through was replaced. [presenceHeld] still says which chats wanted presence.
+     */
+    fun close() {
+        commands.trySend {
+            closed = true
+            typing.keys.toList().forEach { close(typing.remove(it), CordnLiveState.Typing(false)) }
+            presence.keys.toList().forEach { close(presence.remove(it), CordnLiveState.Presence(false)) }
+        }
+    }
+
     /** The message box of [gid] changed by the person's own hand; [nonEmpty] is what it holds now. */
     fun typed(
         gid: String,
         nonEmpty: Boolean,
     ) {
         commands.trySend {
+            if (closed || !showTyping) return@trySend
             if (!nonEmpty) {
                 close(typing.remove(gid), CordnLiveState.Typing(false))
                 return@trySend
@@ -128,7 +220,16 @@ class CordnLiveLeases(
     /** Says `online` in [gid] now and every [PRESENCE_RENEW_MS] until [releasePresence]. */
     fun holdPresence(gid: String) {
         commands.trySend {
-            if (presence[gid]?.job?.isActive == true) return@trySend
+            presenceWanted += gid
+            startPresence(gid)
+        }
+    }
+
+    /** Starts [gid]'s presence lease if it may run and is not running. On the command loop. */
+    private fun startPresence(gid: String) {
+        run {
+            if (closed || !showOnline) return
+            if (presence[gid]?.job?.isActive == true) return
             val lease = Lease(gid)
             presence[gid] = lease
             lease.job =
@@ -143,7 +244,10 @@ class CordnLiveLeases(
 
     /** Gives back [gid]'s presence lease, saying `offline` if `online` went out. */
     fun releasePresence(gid: String) {
-        commands.trySend { close(presence.remove(gid), CordnLiveState.Presence(false)) }
+        commands.trySend {
+            presenceWanted -= gid
+            close(presence.remove(gid), CordnLiveState.Presence(false))
+        }
     }
 
     /** Ends [lease] and, once its opening post is answered, sends [closing] if that one went out. */
@@ -162,5 +266,16 @@ class CordnLiveLeases(
         const val TYPING_RENEW_MS = 8_000L
         const val TYPING_IDLE_MS = 5_000L
         const val PRESENCE_RENEW_MS = 30_000L
+
+        /** Live posts a minute to one coordinator: half of newlay's 120, the rest for real messages. */
+        const val PER_MINUTE = 60
+
+        /** The most at once. */
+        const val BURST = 24
+
+        /** Kept from presence for typing, and what a closing state may borrow. */
+        const val RESERVE = 4
+
+        private const val TAG = "CordnLiveLeases"
     }
 }
