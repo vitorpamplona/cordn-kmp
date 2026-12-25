@@ -80,6 +80,35 @@ interface ICoordinator {
     )
 
     /**
+     * Whether this coordinator has live signals (`msg_post_live`, `include_live`; cordn's draft
+     * `live-signals.md`), from its tool list. False for one that does not, and by default.
+     */
+    suspend fun supportsLiveSignals(): Boolean = false
+
+    /**
+     * Posts a sealed live signal to [gid]'s open streams (`msg_post_live`). Nothing is stored, so
+     * the answer carries no cursor, only the receive time. Throws where [supportsLiveSignals] is
+     * false.
+     */
+    suspend fun postLive(
+        gid: String,
+        sealedBase64: String,
+    ): Long = throw UnsupportedOperationException("this coordinator has no live signals")
+
+    /**
+     * [subscribeMessages], with live frames when [includeLive] asks for them: they go to [onLive]
+     * and never to [onMessage]. By default live frames are not asked for, which is what a
+     * coordinator without live signals has to see.
+     */
+    suspend fun subscribeMessages(
+        cursors: Map<String, Long?>,
+        timeoutMs: Long,
+        includeLive: Boolean,
+        onLive: (LiveFrame) -> Unit,
+        onMessage: (GroupMessage) -> Unit,
+    ) = subscribeMessages(cursors, timeoutMs, onMessage)
+
+    /**
      * How many responses this coordinator chunked over CEP-22 so far.
      *
      * Diagnostics, and the one thing here that is not a tool. Nothing in the

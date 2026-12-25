@@ -29,6 +29,7 @@ import com.vitorpamplona.quartz.nip01Core.relay.normalizer.RelayUrlNormalizer
 import com.vitorpamplona.quartz.nip01Core.signers.EventTemplate
 import com.vitorpamplona.quartz.nip01Core.signers.NostrSignerInternal
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -46,7 +47,7 @@ import kotlin.test.assertTrue
  * Without it a device seals at the last epoch it read, and a member added since cannot open
  * the message.
  */
-@OptIn(ExperimentalEncodingApi::class)
+@OptIn(ExperimentalEncodingApi::class, ExperimentalCoroutinesApi::class)
 class CordnSendCatchUpTest {
     private val gid = "5e1f0f6a-2a3e-4f2c-9a1d-7c6b5e4d3a21"
     private val coordinatorKey = "cc".repeat(32)

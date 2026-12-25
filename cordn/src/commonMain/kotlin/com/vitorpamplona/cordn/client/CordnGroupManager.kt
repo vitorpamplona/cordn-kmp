@@ -22,6 +22,10 @@ package com.vitorpamplona.cordn.client
 
 import com.vitorpamplona.cordn.appEncryptedMedia.CordnMediaEncryption
 import com.vitorpamplona.cordn.appGroupRef.CordnGroupRef
+import com.vitorpamplona.cordn.appLiveSignals.CordnLiveKinds
+import com.vitorpamplona.cordn.appLiveSignals.CordnLiveRoster
+import com.vitorpamplona.cordn.appLiveSignals.CordnLiveSignalCodec
+import com.vitorpamplona.cordn.appLiveSignals.CordnLiveState
 import com.vitorpamplona.cordn.groups.CordnAccountIdentityProof
 import com.vitorpamplona.cordn.groups.CordnCredential
 import com.vitorpamplona.cordn.groups.CordnGroupPolicy
@@ -30,6 +34,7 @@ import com.vitorpamplona.cordn.spec00Coordinator.ConsumedWelcomeRef
 import com.vitorpamplona.cordn.spec00Coordinator.ICoordinator
 import com.vitorpamplona.cordn.spec00Coordinator.JoinRequest
 import com.vitorpamplona.cordn.spec00Coordinator.KeyPackagePublication
+import com.vitorpamplona.cordn.spec00Coordinator.LiveFrame
 import com.vitorpamplona.cordn.spec00Coordinator.TakenKeyPackage
 import com.vitorpamplona.cordn.spec01GroupMetadata.CordnGroupMetadata
 import com.vitorpamplona.cordn.spec02Envelopes.CordnApplicationMessage
@@ -44,6 +49,7 @@ import com.vitorpamplona.cordn.sync.EchoState
 import com.vitorpamplona.cordn.sync.GroupCursor
 import com.vitorpamplona.cordn.sync.Ingestion
 import com.vitorpamplona.cordn.sync.PendingEpochOperation
+import com.vitorpamplona.crypto.random.RandomInstance
 import com.vitorpamplona.mls.codec.TlsReader
 import com.vitorpamplona.mls.framing.ContentType
 import com.vitorpamplona.mls.framing.MlsMessage
@@ -57,6 +63,7 @@ import com.vitorpamplona.mls.group.StagedCommitState
 import com.vitorpamplona.mls.messages.CommitResult
 import com.vitorpamplona.mls.messages.KeyPackageBundle
 import com.vitorpamplona.quartz.nip01Core.core.HexKey
+import com.vitorpamplona.quartz.nip01Core.core.toHexKey
 import com.vitorpamplona.quartz.nip01Core.signers.NostrSigner
 import com.vitorpamplona.quartz.utils.Log
 import com.vitorpamplona.quartz.utils.TimeUtils
@@ -1149,6 +1156,96 @@ class CordnGroupManager(
         }
     }
 
+    // ---- live signals (draft live-signals.md) -----------------------------
+
+    /**
+     * This app process's live session: what tells this device's signals from a linked device's
+     * on the same leaf. Random, in memory, never stored.
+     */
+    val liveSession: String = RandomInstance.bytes(8).toHexKey()
+
+    /** Who is online and typing in each group, from the signals heard on the live stream. */
+    val liveRoster = CordnLiveRoster(accountPubKey, clock)
+
+    /** Null until the coordinator's tool list was read; a failed read is not remembered. */
+    @Volatile
+    private var liveSupported: Boolean? = null
+
+    /**
+     * Whether this coordinator has live signals. Where it does not, nothing is posted, the stream
+     * is opened without `include_live`, and nothing is an error: the coordinator's health is not
+     * touched either way.
+     */
+    suspend fun liveSignalsSupported(): Boolean =
+        liveSupported ?: try {
+            coordinator.supportsLiveSignals().also { liveSupported = it }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.d(TAG) { "could not read ${config.pubKey.take(8)}'s tools: ${e.message}" }
+            false
+        }
+
+    /** A group's live-signal keys at one epoch: what seals ours and opens theirs without the group's lock. */
+    private class LiveKeys(
+        val epoch: Long,
+        val exporter: ByteArray,
+        val signingKey: ByteArray,
+        val signatureKeys: Map<HexKey, List<ByteArray>>,
+    )
+
+    private val liveKeys = ConcurrentMap<String, LiveKeys>()
+
+    /** Re-derives [gid]'s [LiveKeys] when its epoch moved. Runs under [gid]'s lock, at the end of every operation. */
+    private fun refreshLiveKeys(gid: String) {
+        try {
+            val slot = groups[gid]
+            val group = slot?.group
+            if (slot == null || group == null || !group.isLocalMember()) {
+                liveKeys.remove(gid)
+                return
+            }
+            if (liveKeys[gid]?.epoch == group.epoch) return
+            val signatureKeys = mutableMapOf<HexKey, MutableList<ByteArray>>()
+            group.members().forEach { (_, leaf) -> CordnCredential.identityOrNull(leaf)?.let { signatureKeys.getOrPut(it) { mutableListOf() } += leaf.signatureKey } }
+            liveKeys[gid] = LiveKeys(group.epoch, keysOf(slot).payload, group.saveState().signingPrivateKey, signatureKeys)
+        } catch (e: Exception) {
+            liveKeys.remove(gid)
+            Log.d(TAG) { "no live keys for $gid: ${e.message}" }
+        }
+    }
+
+    /**
+     * Posts [state] to [gid]'s open streams, sealed under the group's current epoch. Nothing like
+     * a message send: no catch-up, no record, no retry, and the group's lock is not held across
+     * the network. False when it did not go (no live signals here, not a member, a failed post),
+     * which the next renewal makes up for.
+     */
+    suspend fun sendLive(
+        gid: String,
+        state: CordnLiveState,
+    ): Boolean {
+        if (closed || groups[gid] == null || !liveSignalsSupported()) return false
+        return try {
+            val keys = liveKeys[gid] ?: withGroup(gid) { liveKeys[gid] } ?: return false
+            val envelope = CordnLiveSignalCodec.build(gid, accountPubKey, liveSession, state, clock(), keys.signingKey)
+            coordinator.postLive(gid, CordnLiveSignalCodec.seal(keys.exporter, envelope))
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.d(TAG) { "live ${state.state} in $gid did not go: ${e.message}" }
+            false
+        }
+    }
+
+    /** A live frame off the stream: opened with the cached keys, or dropped without a trace. */
+    private fun hearLive(frame: LiveFrame) {
+        val keys = liveKeys[frame.gid] ?: return
+        val signal = CordnLiveSignalCodec.open(keys.exporter, frame.gid, frame.sealedBase64) { keys.signatureKeys[it].orEmpty() } ?: return
+        liveRoster.accept(signal)
+    }
+
     /** Whether [gid] has seen payloads it could not open, or Commits it could not apply, since the last one it read at its epoch. */
     fun mayBeBehind(gid: String): Boolean = groups[gid] != null && sync.inbox(gid).unopenable > 0
 
@@ -1581,6 +1678,7 @@ class CordnGroupManager(
         tags: Array<Array<String>> = emptyArray(),
     ): CordnDeliveredMessage =
         withGroup(gid) {
+            require(!CordnLiveKinds.isLive(kind)) { "kind $kind is a live signal and never travels as a stored message" }
             requireSlot(gid)
             catchUpBeforeSend(gid)
             // The catch-up may have applied our removal.
@@ -1643,10 +1741,13 @@ class CordnGroupManager(
     ) {
         val gids = gidList()
         if (gids.isEmpty()) return
+        val live = liveSignalsSupported()
+        // Each group's live keys, so a frame can be opened without waiting for its lock.
+        if (live) gids.forEach { gid -> withGroup(gid) { } }
         streamGids = gids.toSet()
         try {
             call {
-                sync.subscribe(gids, timeoutMs, guard = { gid, deliver -> withGroup(gid) { deliver() } }) { gid, ingestion ->
+                sync.subscribe(gids, timeoutMs, guard = { gid, deliver -> withGroup(gid) { deliver() } }, includeLive = live, onLive = ::hearLive) { gid, ingestion ->
                     ingest(gid, ingestion, onDelivery)
                     streamDeliveredAt = clock()
                 }
@@ -1938,9 +2039,12 @@ class CordnGroupManager(
                             // whatever the AAD claims. A leaf that read at this epoch is a member.
                             val received = CordnApplicationMessage.open(decrypted, identitiesOf(slot)[decrypted.senderLeafIndex])
                             // The key that sealed its attachments is the epoch's it was read at.
-                            val delivered = CordnDeliveredMessage(received.envelope, cursor, keys.media, receivedAt)
-                            slot.pendingMessages.addLast(delivered)
-                            emit(Delivery.Message(gid, cursor, received, keys.media, receivedAt))
+                            // A live kind never travels as a stored message: read past it (live-signals.md §4).
+                            if (!CordnLiveKinds.isLive(received.envelope.kind)) {
+                                val delivered = CordnDeliveredMessage(received.envelope, cursor, keys.media, receivedAt)
+                                slot.pendingMessages.addLast(delivered)
+                                emit(Delivery.Message(gid, cursor, received, keys.media, receivedAt))
+                            }
                         }
 
                         // decrypt() applies a Commit, so the epoch has moved already.
@@ -2026,6 +2130,7 @@ class CordnGroupManager(
             if (identitiesOf(slot)[received.senderLeafIndex] != received.sender) {
                 return emit(Delivery.Undecryptable(gid, cursor, "sealed at former epoch $epoch by a sender no longer in the group"))
             }
+            if (CordnLiveKinds.isLive(received.envelope.kind)) return
             val mediaKey = keys.formerMedia.getOrPut(epoch) { CordnMediaEncryption.mediaKeyAt(group, epoch) }
             slot.pendingMessages.addLast(CordnDeliveredMessage(received.envelope, cursor, mediaKey, receivedAt))
             emit(Delivery.Message(gid, cursor, received, mediaKey, receivedAt))
@@ -2128,7 +2233,11 @@ class CordnGroupManager(
     ): T =
         lockOf(gid).withLock {
             if (closed) throw CordnGroupException("this manager was closed; use the coordinator's current session")
-            block()
+            try {
+                block()
+            } finally {
+                refreshLiveKeys(gid)
+            }
         }
 
     private fun lockOf(gid: String): Mutex = groupLocks.getOrPut(gid) { Mutex() }

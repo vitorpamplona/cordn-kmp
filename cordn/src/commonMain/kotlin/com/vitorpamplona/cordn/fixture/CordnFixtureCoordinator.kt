@@ -21,6 +21,7 @@
 package com.vitorpamplona.cordn.fixture
 
 import com.vitorpamplona.cordn.spec00Coordinator.CoordinatorFields
+import com.vitorpamplona.cordn.spec00Coordinator.CoordinatorLiveTools
 import com.vitorpamplona.cordn.spec00Coordinator.CoordinatorMethod
 import com.vitorpamplona.mls.codec.TlsReader
 import com.vitorpamplona.mls.messages.MlsKeyPackage
@@ -112,6 +113,23 @@ class CordnFixtureCoordinator(
      * poll's deadline sets this.
      */
     var messageClock: (() -> Long)? = null
+
+    /**
+     * Whether this coordinator has live signals (draft `live-signals.md`): `tools/list` names
+     * `msg_post_live`, which then takes posts, and a `msg_sub_many` with `include_live` carries
+     * them. Off by default, as lab-cordn and cordn-rs are today.
+     */
+    var liveSignals: Boolean = false
+
+    /**
+     * Live posts no stream has carried yet. A real coordinator hands a signal only to the
+     * streams open at that moment; this fixture's streams open and close in one answer, so it
+     * hands each to the next live stream that asks for its group instead.
+     */
+    private val pendingLive = mutableListOf<JsonObject>()
+
+    /** Every live post taken, oldest first, for assertions. */
+    val livePosts = mutableListOf<JsonObject>()
 
     /** Messages posted to [gid], oldest first. */
     fun posted(gid: String): List<String> = messages[gid].orEmpty().map { it[CoordinatorFields.MSG_64]!!.jsonPrimitive.content }
@@ -212,6 +230,31 @@ class CordnFixtureCoordinator(
         calls += Call(name, caller, args)
 
         scriptedResults[name]?.let { return success(id, it) }
+
+        if (request.method == "tools/list") {
+            val tools = CoordinatorMethod.entries.map { it.wire } + if (liveSignals) listOf(CoordinatorLiveTools.MSG_POST_LIVE) else emptyList()
+            return JsonRpcSuccess(id, buildJsonObject { put(CoordinatorFields.TOOLS, buildJsonArray { tools.forEach { add(buildJsonObject { put(CoordinatorFields.NAME, it) }) } }) })
+        }
+
+        if (name == CoordinatorLiveTools.MSG_POST_LIVE) {
+            if (!liveSignals) return JsonRpcFailure(id, JsonRpcError(-32602, "Unknown tool: $name"))
+            val frame =
+                buildJsonObject {
+                    put(CoordinatorFields.LIVE, true)
+                    put(CoordinatorFields.GID, args.str(CoordinatorFields.GID))
+                    put(CoordinatorFields.MSG_64, args.str(CoordinatorFields.MSG_64))
+                    put(CoordinatorFields.AT, clock++)
+                }
+            livePosts += frame
+            pendingLive += frame
+            return success(
+                id,
+                buildJsonObject {
+                    put(CoordinatorFields.GID, args.str(CoordinatorFields.GID))
+                    put(CoordinatorFields.AT, frame[CoordinatorFields.AT]!!)
+                },
+            )
+        }
 
         val structured =
             when (name) {
@@ -409,7 +452,10 @@ class CordnFixtureCoordinator(
                         var progress = 1.0
                         val frames = mutableListOf<JsonRpcNotification>()
                         frames += OpenStreamFrame.start(token, progress).envelope.toNotification()
-                        after(args).forEachIndexed { index, message ->
+                        val wantsLive = liveSignals && args[CoordinatorFields.INCLUDE_LIVE]?.jsonPrimitive?.content == "true"
+                        val gids = args[CoordinatorFields.GROUPS]!!.jsonArray.map { it.jsonObject.str(CoordinatorFields.GID) }.toSet()
+                        val live = if (wantsLive) pendingLive.filter { it.str(CoordinatorFields.GID) in gids }.also { pendingLive.removeAll(it) } else emptyList()
+                        (after(args) + live).forEachIndexed { index, message ->
                             progress += 1.0
                             frames +=
                                 OpenStreamFrame

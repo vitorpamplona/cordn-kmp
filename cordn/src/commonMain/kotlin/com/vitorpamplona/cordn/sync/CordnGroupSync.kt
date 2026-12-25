@@ -22,6 +22,7 @@ package com.vitorpamplona.cordn.sync
 
 import com.vitorpamplona.cordn.spec00Coordinator.GroupMessage
 import com.vitorpamplona.cordn.spec00Coordinator.ICoordinator
+import com.vitorpamplona.cordn.spec00Coordinator.LiveFrame
 import com.vitorpamplona.cordn.spec00Coordinator.PostedMessage
 import com.vitorpamplona.quartz.utils.concurrent.PlatformLock
 import com.vitorpamplona.quartz.utils.concurrent.withLock
@@ -182,6 +183,8 @@ class CordnGroupSync(
         gids: Collection<String>,
         timeoutMs: Long,
         guard: suspend (gid: String, deliver: () -> Unit) -> Unit,
+        includeLive: Boolean = false,
+        onLive: (LiveFrame) -> Unit = {},
         onMessage: (String, Ingestion) -> Unit,
     ) {
         require(gids.isNotEmpty()) { "subscribe needs at least one group" }
@@ -196,6 +199,9 @@ class CordnGroupSync(
                 client.subscribeMessages(
                     cursors = gids.associateWith { inbox(it).cursor.afterOrNull() },
                     timeoutMs = timeoutMs,
+                    includeLive = includeLive,
+                    // Straight on, never queued with the records: a live frame changes no state.
+                    onLive = { frame -> if (frame.gid in requested) onLive(frame) },
                 ) { message -> if (message.gid in requested) queue.trySend(message) }
             } catch (e: Throwable) {
                 worker.cancel()

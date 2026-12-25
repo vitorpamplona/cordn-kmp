@@ -20,6 +20,8 @@
  */
 package com.vitorpamplona.cordn.spec00Coordinator
 
+import com.vitorpamplona.quartz.contextvm.jsonrpc.JsonRpcFailure
+import com.vitorpamplona.quartz.contextvm.jsonrpc.JsonRpcSuccess
 import com.vitorpamplona.quartz.contextvm.mcp.CvmMcpClient
 import com.vitorpamplona.quartz.contextvm.transport.CvmTransport
 import com.vitorpamplona.quartz.contextvm.transport.TimeoutMode
@@ -29,13 +31,16 @@ import com.vitorpamplona.quartz.nip01Core.core.OptimizedJsonMapper
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 import kotlinx.serialization.json.put
+import kotlin.concurrent.Volatile
 
 /**
  * The cordn coordinator's eleven tools, typed.
@@ -310,9 +315,26 @@ class CoordinatorClient(
         cursors: Map<String, Long?>,
         timeoutMs: Long,
         onMessage: (GroupMessage) -> Unit,
+    ) = subscribeMessages(cursors, timeoutMs, includeLive = false, onLive = {}, onMessage = onMessage)
+
+    /**
+     * [subscribeMessages], asking for live frames when [includeLive] is set. `include_live` is
+     * written only then: a coordinator without live signals must not see it. A frame marked
+     * `"live": true` goes to [onLive], never to [onMessage].
+     */
+    override suspend fun subscribeMessages(
+        cursors: Map<String, Long?>,
+        timeoutMs: Long,
+        includeLive: Boolean,
+        onLive: (LiveFrame) -> Unit,
+        onMessage: (GroupMessage) -> Unit,
     ) {
         require(cursors.isNotEmpty()) { "msg_sub_many needs at least one group" }
-        val args = buildJsonObject { put(CoordinatorFields.GROUPS, groupsArray(cursors)) }
+        val args =
+            buildJsonObject {
+                put(CoordinatorFields.GROUPS, groupsArray(cursors))
+                if (includeLive) put(CoordinatorFields.INCLUDE_LIVE, true)
+            }
         val result =
             mcp.callTool(
                 name = CoordinatorMethod.MSG_SUB_MANY.wire,
@@ -325,12 +347,70 @@ class CoordinatorClient(
                 onStreamFragment = { fragment ->
                     // A malformed frame is the coordinator's problem, not a
                     // reason to tear down a live subscription over other groups.
-                    runCatching { groupMessage(Json.parseToJsonElement(fragment).jsonObject) }
-                        .getOrNull()
-                        ?.let(onMessage)
+                    val json = runCatching { Json.parseToJsonElement(fragment).jsonObject }.getOrNull()
+                    if (json != null) {
+                        if (json[CoordinatorFields.LIVE]?.jsonPrimitive?.booleanOrNull == true) {
+                            runCatching { LiveFrame(json.str(CoordinatorFields.GID), json.str(CoordinatorFields.MSG_64), json.num(CoordinatorFields.AT)) }
+                                .getOrNull()
+                                ?.let { runCatching { onLive(it) } }
+                        } else {
+                            runCatching { groupMessage(json) }.getOrNull()?.let(onMessage)
+                        }
+                    }
                 },
             )
         if (result.isError) throw CoordinatorRefusedException("msg_sub_many failed: ${result.error?.message}", result.error?.code)
+    }
+
+    // ---- live signals (draft) ---------------------------------------------
+
+    /** The tool names `tools/list` gave, read once per client. */
+    @Volatile
+    private var toolNames: Set<String>? = null
+
+    /** Whether `tools/list` names `msg_post_live`. Read once; a failed read is not remembered. */
+    override suspend fun supportsLiveSignals(): Boolean = CoordinatorLiveTools.MSG_POST_LIVE in (toolNames ?: listToolNames().also { toolNames = it })
+
+    private suspend fun listToolNames(): Set<String> {
+        val names = mutableSetOf<String>()
+        var cursor: String? = null
+        repeat(MAX_TOOL_PAGES) {
+            val page = mcp.listTools(cursor)
+            if (page is JsonRpcFailure) throw CoordinatorRefusedException("tools/list failed: ${page.error.message}", page.error.code)
+            val result = (page as? JsonRpcSuccess)?.result as? JsonObject ?: throw CoordinatorException("tools/list returned no result object")
+            result[CoordinatorFields.TOOLS]?.jsonArray?.forEach { tool ->
+                (tool as? JsonObject)
+                    ?.get(CoordinatorFields.NAME)
+                    ?.jsonPrimitive
+                    ?.contentOrNull
+                    ?.let { names += it }
+            }
+            cursor = result[CoordinatorFields.NEXT_CURSOR]?.jsonPrimitive?.contentOrNull ?: return names
+        }
+        return names
+    }
+
+    /**
+     * `msg_post_live`: one attempt, a short wait. A late signal is worth nothing, so a slow post
+     * is given up rather than queued. Returns the coordinator's receive time.
+     */
+    override suspend fun postLive(
+        gid: String,
+        sealedBase64: String,
+    ): Long {
+        val result =
+            mcp.callTool(
+                CoordinatorLiveTools.MSG_POST_LIVE,
+                buildJsonObject {
+                    put(CoordinatorFields.GID, gid)
+                    put(CoordinatorFields.MSG_64, sealedBase64)
+                },
+                CoordinatorLiveTools.IDENTITY,
+                LIVE_POST_TIMEOUT_MS,
+            )
+        if (result.isError) throw CoordinatorRefusedException("msg_post_live failed: ${result.error?.message ?: "unknown error"}", result.error?.code)
+        val body = (result.result as? JsonObject)?.get(CoordinatorFields.STRUCTURED_CONTENT)?.jsonObject
+        return body?.numOrNull(CoordinatorFields.AT) ?: 0L
     }
 
     // ---- plumbing --------------------------------------------------------
@@ -389,4 +469,12 @@ class CoordinatorClient(
     private fun JsonObject.numOrNull(key: String) = this[key]?.jsonPrimitive?.long
 
     private fun JsonObject.bool(key: String) = this[key]?.jsonPrimitive?.content?.toBoolean() ?: false
+
+    private companion object {
+        /** Well inside a typing lease (30 s), so a slow post is dropped, not queued behind the next one. */
+        const val LIVE_POST_TIMEOUT_MS = 8_000L
+
+        /** Tool lists are short; a server paging forever is not followed. */
+        const val MAX_TOOL_PAGES = 5
+    }
 }

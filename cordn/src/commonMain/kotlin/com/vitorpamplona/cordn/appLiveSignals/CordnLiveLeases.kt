@@ -1,0 +1,166 @@
+/*
+ * Copyright (c) 2025 Vitor Pamplona
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy of
+ * this software and associated documentation files (the "Software"), to deal in
+ * the Software without restriction, including without limitation the rights to use,
+ * copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the
+ * Software, and to permit persons to whom the Software is furnished to do so,
+ * subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+ * FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+ * COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN
+ * AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+ * WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+ */
+package com.vitorpamplona.cordn.appLiveSignals
+
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+
+/**
+ * The live signals this device sends, as leases (Staircase's `docs/live-signals.md`, "Who is
+ * typing" and "Who is online"): a screen takes or gives back a lease and never sends a signal
+ * itself.
+ *
+ * - **Typing.** [typed] is fed the person's own edits of the message box and nothing else. The
+ *   first one that leaves it non-empty says `start` at once; it is renewed every
+ *   [TYPING_RENEW_MS] while edits keep coming, and says `stop` when the box empties, after
+ *   [TYPING_IDLE_MS] with no edit, or on [stopTyping] (a send, leaving the chat). What is typed
+ *   is never sent.
+ * - **Presence.** [holdPresence] says `online` at once and every [PRESENCE_RENEW_MS];
+ *   [releasePresence] says `offline` once.
+ * - A closing state follows its opening one however fast the lease is given back: the posts of
+ *   one lease go one at a time, and the closing one is sent only if the opening one went out.
+ * - [send] is best effort: a signal that could not go is forgotten, and the next renewal says it.
+ */
+class CordnLiveLeases(
+    private val scope: CoroutineScope,
+    private val send: suspend (gid: String, state: CordnLiveState) -> Boolean,
+) {
+    private inner class Lease(
+        val gid: String,
+    ) {
+        /** One post of this lease at a time, so a closing state cannot overtake its opening one. */
+        val posts = Mutex()
+
+        /** Whether an opening state went out and its closing one is owed. */
+        var open = false
+        var job: Job? = null
+        val edits = Channel<Unit>(Channel.CONFLATED)
+
+        suspend fun post(state: CordnLiveState) {
+            posts.withLock {
+                val opening = state == CordnLiveState.Typing(true) || state == CordnLiveState.Presence(true)
+                if (!opening && !open) return
+                val went = runCatching { send(gid, state) }.getOrDefault(false)
+                if (opening && went) open = true
+                if (!opening) open = false
+            }
+        }
+    }
+
+    /** Every take and give-back, in the order the screen made them, so a stop cannot run before its start. */
+    private val commands = Channel<() -> Unit>(Channel.UNLIMITED)
+    private val typing = mutableMapOf<String, Lease>()
+    private val presence = mutableMapOf<String, Lease>()
+
+    init {
+        scope.launch { for (command in commands) command() }
+    }
+
+    /** The message box of [gid] changed by the person's own hand; [nonEmpty] is what it holds now. */
+    fun typed(
+        gid: String,
+        nonEmpty: Boolean,
+    ) {
+        commands.trySend {
+            if (!nonEmpty) {
+                close(typing.remove(gid), CordnLiveState.Typing(false))
+                return@trySend
+            }
+            val running = typing[gid]
+            if (running?.job?.isActive == true) {
+                running.edits.trySend(Unit)
+                return@trySend
+            }
+            val lease = Lease(gid)
+            typing[gid] = lease
+            lease.job =
+                scope.launch {
+                    // Not cancellable: once it may have gone out, its stop is owed.
+                    withContext(NonCancellable) { lease.post(CordnLiveState.Typing(true)) }
+                    val renew =
+                        launch {
+                            while (true) {
+                                delay(TYPING_RENEW_MS)
+                                lease.post(CordnLiveState.Typing(true))
+                            }
+                        }
+                    while (withTimeoutOrNull(TYPING_IDLE_MS) { lease.edits.receive() } != null) {
+                        // each edit restarts the idle wait
+                    }
+                    renew.cancelAndJoin()
+                    lease.post(CordnLiveState.Typing(false))
+                }
+        }
+    }
+
+    /** Gives back [gid]'s typing lease: a send, leaving the chat, the app leaving the front. */
+    fun stopTyping(gid: String) {
+        commands.trySend { close(typing.remove(gid), CordnLiveState.Typing(false)) }
+    }
+
+    /** Says `online` in [gid] now and every [PRESENCE_RENEW_MS] until [releasePresence]. */
+    fun holdPresence(gid: String) {
+        commands.trySend {
+            if (presence[gid]?.job?.isActive == true) return@trySend
+            val lease = Lease(gid)
+            presence[gid] = lease
+            lease.job =
+                scope.launch {
+                    while (true) {
+                        withContext(NonCancellable) { lease.post(CordnLiveState.Presence(true)) }
+                        delay(PRESENCE_RENEW_MS)
+                    }
+                }
+        }
+    }
+
+    /** Gives back [gid]'s presence lease, saying `offline` if `online` went out. */
+    fun releasePresence(gid: String) {
+        commands.trySend { close(presence.remove(gid), CordnLiveState.Presence(false)) }
+    }
+
+    /** Ends [lease] and, once its opening post is answered, sends [closing] if that one went out. */
+    private fun close(
+        lease: Lease?,
+        closing: CordnLiveState,
+    ) {
+        lease ?: return
+        scope.launch {
+            lease.job?.cancelAndJoin()
+            withContext(NonCancellable) { lease.post(closing) }
+        }
+    }
+
+    companion object {
+        const val TYPING_RENEW_MS = 8_000L
+        const val TYPING_IDLE_MS = 5_000L
+        const val PRESENCE_RENEW_MS = 30_000L
+    }
+}
