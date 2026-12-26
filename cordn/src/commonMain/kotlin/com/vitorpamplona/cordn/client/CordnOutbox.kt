@@ -324,7 +324,7 @@ class CordnOutbox(
         _entries.value.forEach { e ->
             if (e.sealed.isNotEmpty()) {
                 val envelope = e.envelope(accountPubKey)
-                e.sealed.forEach { runCatching { m.expectOwnMessage(e.gid, it, envelope) } }
+                e.sealed.forEach { val _ = runCatching { m.expectOwnMessage(e.gid, it, envelope) } }
             }
         }
         kick()
@@ -369,7 +369,7 @@ class CordnOutbox(
         if (gone.state == CordnOutboxState.SENDING) return
         _entries.update { list -> list.filterNot { it.id == id } }
         save()
-        manager()?.let { runCatching { it.forgetOwnMessage(gone.gid, gone.envelopeId) } }
+        manager()?.let { val _ = runCatching { it.forgetOwnMessage(gone.gid, gone.envelopeId) } }
     }
 
     /** Sends a failed message again, by hand. One in doubt is settled first, like any other. */
@@ -557,7 +557,7 @@ class CordnOutbox(
     ): Boolean {
         _entries.update { list -> list.filterNot { it.id == entry.id } }
         save()
-        runCatching { m.forgetOwnMessage(entry.gid, entry.envelopeId) }
+        val _ = runCatching { m.forgetOwnMessage(entry.gid, entry.envelopeId) }
         runCatching { onSent?.invoke(entry, message) }.onFailure { Log.w(TAG, "a sent message's listener failed", it) }
         return true
     }

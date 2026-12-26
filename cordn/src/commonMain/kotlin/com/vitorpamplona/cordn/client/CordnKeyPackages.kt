@@ -27,6 +27,8 @@ import com.vitorpamplona.cordn.spec00Coordinator.AvailableKeyPackage
 import com.vitorpamplona.cordn.spec00Coordinator.CoordinatorNotSentException
 import com.vitorpamplona.cordn.spec00Coordinator.CoordinatorRefusedException
 import com.vitorpamplona.cordn.spec00Coordinator.ICoordinator
+import com.vitorpamplona.mls.crypto.MlsCipherSuite
+import com.vitorpamplona.mls.crypto.SignatureKeyPair
 import com.vitorpamplona.mls.group.MlsGroup
 import com.vitorpamplona.mls.messages.KeyPackageBundle
 import com.vitorpamplona.mls.messages.KeyPackageBundleCodec
@@ -465,9 +467,10 @@ class CordnKeyPackages(
             // is minted from both. The leaf carries an app_data_dictionary, so it lists 0x0006.
             val leaf = CordnAccountIdentityProof.newLeafIdentity(proofSigner)
             return MlsGroup.createKeyPackage(
-                identity = identity,
-                policy = CordnGroupPolicy,
-                leafSignatureKeyPair = leaf.keyPair,
+                identity,
+                MlsCipherSuite.DEFAULT,
+                CordnGroupPolicy,
+                SignatureKeyPair(leaf.keyPair.privateKey, leaf.keyPair.publicKey),
                 leafExtensions = leaf.leafExtensions,
                 capabilities = CordnAccountIdentityProof.leafCapabilities(),
                 keyPackageExtensions = keyPackageExtensions,

@@ -352,7 +352,7 @@ class CoordinatorClient(
                         if (json[CoordinatorFields.LIVE]?.jsonPrimitive?.booleanOrNull == true) {
                             runCatching { LiveFrame(json.str(CoordinatorFields.GID), json.str(CoordinatorFields.MSG_64), json.num(CoordinatorFields.AT)) }
                                 .getOrNull()
-                                ?.let { runCatching { onLive(it) } }
+                                ?.let { val _ = runCatching { onLive(it) } }
                         } else {
                             runCatching { groupMessage(json) }.getOrNull()?.let(onMessage)
                         }
