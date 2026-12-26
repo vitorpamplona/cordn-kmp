@@ -7,7 +7,7 @@
 [![License: MIT](https://img.shields.io/github/license/vitorpamplona/cordn-kmp?labelColor=27303D&color=0877d2)](LICENSE)
 
 [cordn](https://cordn.net), MLS group messaging whose delivery service is an MCP coordinator reached
-over Nostr, for Kotlin Multiplatform: JVM, Android, iOS, macOS and Linux. It implements the cordn
+over Nostr, for Kotlin Multiplatform: JVM, Android, iOS, macOS, Linux and the web (Wasm). It implements the cordn
 specs (coordinator tools, group metadata, envelopes, sealed payloads, group refs, encrypted media,
 multi-device) on top of [Quartz](https://github.com/vitorpamplona/quartz) and the RFC 9420 engine
 [mls-kmp](https://github.com/vitorpamplona/mls-kmp), and ships a headless client,

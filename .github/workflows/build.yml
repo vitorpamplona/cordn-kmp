@@ -129,6 +129,46 @@ jobs:
           detailed_summary: true
           fail_on_failure: true
 
+  # Runs commonTest on Node for the web target (wasmJs): one thread that can't block, and Quartz's
+  # pure-Kotlin secp256k1 backend instead of libsecp256k1.
+  test-web:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v6.1.0
+        with:
+          distribution: 'temurin'
+          java-version: 21
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+
+      - name: Resolve Quartz
+        run: echo "QUARTZ_ARGS=$(QUARTZ_CLONE_TO=$RUNNER_TEMP/quartz tools/ci/quartz-args.sh)" >> $GITHUB_ENV
+
+      - name: Resolve mls-kmp
+        run: echo "MLS_KMP_ARGS=$(MLS_KMP_CLONE_TO=$RUNNER_TEMP/mls-kmp tools/ci/mls-kmp-args.sh)" >> $GITHUB_ENV
+
+      - name: Test Wasm (Node)
+        run: ./gradlew $QUARTZ_ARGS $MLS_KMP_ARGS :cordn:wasmJsNodeTest
+
+      - name: Wasm Test Report
+        uses: mikepenz/action-junit-report@6ef3fdcfcd5f0b5d14df3e659ef19b8c6820f93d # v6.6.1
+        if: always()
+        with:
+          report_paths: 'cordn/build/test-results/wasmJsNodeTest/TEST-*.xml'
+          annotate_only: true
+          detailed_summary: true
+          fail_on_failure: true
+
   # Apple test binaries link and run only on macOS.
   test-apple:
     needs: build

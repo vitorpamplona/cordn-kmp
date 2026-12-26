@@ -105,7 +105,7 @@ jobs:
             :cordn:compileAppleMainKotlinMetadata
 
       - name: Check
-        run: ./gradlew :cordn:jvmTest :cordn:linuxX64Test
+        run: ./gradlew :cordn:jvmTest :cordn:linuxX64Test :cordn:wasmJsNodeTest
 
       # Tag v1.2.3 publishes version 1.2.3.
       - name: Set version for tag

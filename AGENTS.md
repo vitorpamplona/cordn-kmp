@@ -1,7 +1,7 @@
 # cordn KMP
 
 cordn (MLS group messaging whose delivery service is an MCP server reached over Nostr, rather than
-relays) as a Kotlin Multiplatform library for JVM, Android, iOS, macOS and Linux, published as
+relays) as a Kotlin Multiplatform library for JVM, Android, iOS, macOS, Linux and the web (Wasm), published as
 `com.vitorpamplona.cordn:cordn` on Nostr + Blossom through [Magpie](https://github.com/vitorpamplona/magpie)
 (Maven Central up to 1.2.1). It is built on [Quartz](https://github.com/vitorpamplona/quartz)
 (events, signers, NIP-44 and `contextvm`, MCP over Nostr) and the RFC 9420 engine
@@ -63,7 +63,8 @@ checked against ts-mls through Staircase fixtures (`src/commonTest/resources/tsm
 - Persisted formats are API: a store's bytes, a backup file, a TLV. Changing one breaks every device
   that already wrote it.
 - `commonMain` and `commonTest` stay free of JVM-only APIs; `verifyKmpPurity` and the metadata
-  compiles catch most of it on Linux, CI's `test-apple` job the rest. Use `kotlin.concurrent.Volatile`
+  compiles catch most of it on Linux, CI's `test-apple` job the rest. The web target (`wasmJs`) has
+  one thread that can't block: no `runBlocking` or `Dispatchers.IO` there either. Use `kotlin.concurrent.Volatile`
   and Quartz's `PlatformLock`/`ConcurrentMap`.
 - JVM target is 21, Quartz's: a library can't target a lower JVM than its dependencies. Releases follow semantic versioning; Amethyst pins a version.
 - Compiler warnings are errors in every compilation (tests too); `-PwarningsAsErrors=false` turns that
@@ -83,6 +84,7 @@ it before stating it: write the failing case first, watch it fail, then explain.
 ./gradlew :cordn:jvmTest                       # also `./gradlew test`
 ./gradlew :cordn:verifyKmpPurity :cordn:compileCommonMainKotlinMetadata :cordn:compileAppleMainKotlinMetadata
 ./gradlew :cordn:linuxX64Test                  # the whole suite on Linux Native
+./gradlew :cordn:wasmJsNodeTest                # commonTest on Node, for the web target
 ./gradlew :cordn:iosSimulatorArm64Test         # macOS only
 ```
 

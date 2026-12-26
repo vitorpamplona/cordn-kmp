@@ -17,7 +17,7 @@ QUARTZ_ARGS=$(tools/ci/quartz-args.sh) || exit 1
 
 # The same checks as CI's build job. The JVM tests compile shared code for the JVM only, where
 # java.util and java.io APIs still resolve; the metadata compiles reject them, so a break that only
-# iOS or Linux Native would hit fails here on any host. linuxX64Test and the Apple tests run in CI.
+# iOS or Linux Native would hit fails here on any host. linuxX64Test, wasmJsNodeTest and the Apple tests run in CI.
 TASKS=(
     spotlessCheck
     :cordn:verifyKmpPurity
