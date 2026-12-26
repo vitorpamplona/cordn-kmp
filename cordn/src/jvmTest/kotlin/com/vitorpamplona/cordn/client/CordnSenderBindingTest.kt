@@ -100,6 +100,7 @@ class CordnSenderBindingTest {
         val alice: CordnGroupManager,
         val bob: CordnGroupManager,
         val carol: CordnGroupManager,
+        val carolView: FakeCoordinator,
     )
 
     /** Alice's egalitarian group with Bob and Carol, everyone caught up. */
@@ -116,10 +117,11 @@ class CordnSenderBindingTest {
 
         val bobManager = manager(bob, coordinator.viewAs(bob))
         bobManager.joinPendingWelcomes({ bobBundle })
-        val carolManager = manager(carol, coordinator.viewAs(carol))
+        val carolView = coordinator.viewAs(carol)
+        val carolManager = manager(carol, carolView)
         carolManager.joinPendingWelcomes({ carolBundle })
         listOf(aliceManager, bobManager, carolManager).forEach { it.catchUp { } }
-        return Room(coordinator, aliceManager, bobManager, carolManager)
+        return Room(coordinator, aliceManager, bobManager, carolManager, carolView)
     }
 
     /** What a member's own client cannot be stopped from doing: AAD and envelope both claiming [claimed]. */
@@ -215,7 +217,8 @@ class CordnSenderBindingTest {
             r.bob.send(gid, "now")
             assertEquals(listOf(bob), r.alice.messages().map { it.received.sender })
 
-            r.alice.updateGroupMetadata(gid) { it.copy(name = "renamed") }
+            // Carol seals at epoch 1 and Alice's rename lands while her post is on its way.
+            r.carolView.beforeNextPost = { r.alice.updateGroupMetadata(gid) { it.copy(name = "renamed") } }
             r.carol.send(gid, "one behind")
             val late = r.alice.messages()
             assertEquals(listOf(carol), late.map { it.received.sender })

@@ -93,6 +93,16 @@ enum class CoordinatorMethod(
     MSG_SUB_MANY("msg_sub_many", DualSigner.Identity.EPHEMERAL),
 }
 
+/**
+ * The optional tools of cordn's draft `live-signals.md`, outside [CoordinatorMethod] because a
+ * coordinator need not have them: a client learns from `tools/list` whether it does. They ride
+ * the ephemeral identity, like the message path.
+ */
+object CoordinatorLiveTools {
+    const val MSG_POST_LIVE = "msg_post_live"
+    val IDENTITY = DualSigner.Identity.EPHEMERAL
+}
+
 /** Argument and result field names, from `packages/core/src/contracts.ts`. */
 object CoordinatorFields {
     const val KP_REF = "kp_ref"
@@ -117,6 +127,11 @@ object CoordinatorFields {
     const val CURSOR = "cursor"
     const val AFTER = "after"
     const val SUBSCRIBED = "subscribed"
+    const val INCLUDE_LIVE = "include_live"
+    const val LIVE = "live"
+    const val TOOLS = "tools"
+    const val NAME = "name"
+    const val NEXT_CURSOR = "nextCursor"
 
     /** MCP puts a tool's typed output here; `content` carries the display form. */
     const val STRUCTURED_CONTENT = "structuredContent"

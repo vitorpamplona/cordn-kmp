@@ -28,6 +28,7 @@ import com.vitorpamplona.cordn.spec00Coordinator.CoordinatorNotSentException
 import com.vitorpamplona.cordn.spec00Coordinator.GroupMessage
 import com.vitorpamplona.cordn.spec00Coordinator.ICoordinator
 import com.vitorpamplona.cordn.spec00Coordinator.JoinRequest
+import com.vitorpamplona.cordn.spec00Coordinator.LiveFrame
 import com.vitorpamplona.cordn.spec00Coordinator.PendingWelcome
 import com.vitorpamplona.cordn.spec00Coordinator.PostedMessage
 import com.vitorpamplona.cordn.spec00Coordinator.PublishedKeyPackage
@@ -126,6 +127,21 @@ internal class ClosableCoordinator(
         timeoutMs: Long,
         onMessage: (GroupMessage) -> Unit,
     ) = guarded { inner.subscribeMessages(cursors, timeoutMs, onMessage) }
+
+    override suspend fun subscribeMessages(
+        cursors: Map<String, Long?>,
+        timeoutMs: Long,
+        includeLive: Boolean,
+        onLive: (LiveFrame) -> Unit,
+        onMessage: (GroupMessage) -> Unit,
+    ) = guarded { inner.subscribeMessages(cursors, timeoutMs, includeLive, onLive, onMessage) }
+
+    override suspend fun supportsLiveSignals(): Boolean = guarded { inner.supportsLiveSignals() }
+
+    override suspend fun postLive(
+        gid: String,
+        sealedBase64: String,
+    ): Long = guarded { inner.postLive(gid, sealedBase64) }
 
     override val oversizedTransfers: Int get() = inner.oversizedTransfers
 

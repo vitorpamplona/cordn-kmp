@@ -22,6 +22,7 @@ package com.vitorpamplona.cordn.sync
 
 import com.vitorpamplona.cordn.spec00Coordinator.GroupMessage
 import com.vitorpamplona.cordn.spec00Coordinator.ICoordinator
+import com.vitorpamplona.cordn.spec00Coordinator.LiveFrame
 import com.vitorpamplona.cordn.spec00Coordinator.PostedMessage
 import com.vitorpamplona.quartz.utils.concurrent.PlatformLock
 import com.vitorpamplona.quartz.utils.concurrent.withLock
@@ -182,6 +183,8 @@ class CordnGroupSync(
         gids: Collection<String>,
         timeoutMs: Long,
         guard: suspend (gid: String, deliver: () -> Unit) -> Unit,
+        includeLive: Boolean = false,
+        onLive: (LiveFrame) -> Unit = {},
         onMessage: (String, Ingestion) -> Unit,
     ) {
         require(gids.isNotEmpty()) { "subscribe needs at least one group" }
@@ -193,10 +196,22 @@ class CordnGroupSync(
                     for (message in queue) guard(message.gid) { deliver(message, onMessage) }
                 }
             try {
-                client.subscribeMessages(
-                    cursors = gids.associateWith { inbox(it).cursor.afterOrNull() },
-                    timeoutMs = timeoutMs,
-                ) { message -> if (message.gid in requested) queue.trySend(message) }
+                val cursors = gids.associateWith { inbox(it).cursor.afterOrNull() }
+                val onRecord: (GroupMessage) -> Unit = { message -> if (message.gid in requested) queue.trySend(message) }
+                if (includeLive) {
+                    client.subscribeMessages(
+                        cursors = cursors,
+                        timeoutMs = timeoutMs,
+                        includeLive = true,
+                        // Straight on, never queued with the records: a live frame changes no state.
+                        onLive = { frame -> if (frame.gid in requested) onLive(frame) },
+                        onMessage = onRecord,
+                    )
+                } else {
+                    // The plain call without live signals, so a wrapper that only overrides it
+                    // (an `ICoordinator by delegate`) still sees every stream.
+                    client.subscribeMessages(cursors, timeoutMs, onRecord)
+                }
             } catch (e: Throwable) {
                 worker.cancel()
                 throw e

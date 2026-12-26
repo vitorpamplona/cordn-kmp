@@ -20,17 +20,21 @@
  */
 package com.vitorpamplona.cordn.client
 
+import com.vitorpamplona.cordn.groups.CordnAccountIdentityProof
 import com.vitorpamplona.cordn.groups.CordnCredential
 import com.vitorpamplona.cordn.groups.CordnGroupPolicy
 import com.vitorpamplona.cordn.spec00Coordinator.AvailableKeyPackage
 import com.vitorpamplona.cordn.spec00Coordinator.CoordinatorNotSentException
 import com.vitorpamplona.cordn.spec00Coordinator.CoordinatorRefusedException
 import com.vitorpamplona.cordn.spec00Coordinator.ICoordinator
+import com.vitorpamplona.mls.crypto.MlsCipherSuite
+import com.vitorpamplona.mls.crypto.SignatureKeyPair
 import com.vitorpamplona.mls.group.MlsGroup
 import com.vitorpamplona.mls.messages.KeyPackageBundle
 import com.vitorpamplona.mls.messages.KeyPackageBundleCodec
 import com.vitorpamplona.quartz.nip01Core.core.HexKey
 import com.vitorpamplona.quartz.nip01Core.core.toHexKey
+import com.vitorpamplona.quartz.nip01Core.signers.NostrSigner
 import com.vitorpamplona.quartz.utils.TimeUtils
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -116,6 +120,12 @@ class CordnKeyPackages(
     private val accountPubKey: HexKey,
     private val coordinator: ICoordinator,
     private val store: CordnKeyPackageStore,
+    /**
+     * The account's signer, to write the account identity proof into every leaf this mints
+     * ([CordnAccountIdentityProof]). Null mints leaves without one, as before; Staircase then
+     * shows the account as "key not confirmed".
+     */
+    private val proofSigner: NostrSigner? = null,
 ) {
     private val _published = MutableStateFlow<Set<String>>(emptySet())
 
@@ -371,8 +381,26 @@ class CordnKeyPackages(
         // without either, maintaining would be publishing the first package on the user's behalf.
         val mine = refresh().mine
         if (mine.isEmpty() && !confirmedHere) return
-        topUpFrom(mine, DEFAULT_POOL)
-        ensureLastResortFrom(mine)
+        val current = if (replaceUnproven(mine)) refresh().mine else mine
+        topUpFrom(current, DEFAULT_POOL)
+        ensureLastResortFrom(current)
+    }
+
+    /**
+     * Withdraws this device's packages whose leaf carries no account identity proof, so the
+     * top-up below replaces them with ones that do. Only with a [proofSigner]: without one the
+     * replacements would carry none either.
+     *
+     * The private halves stay, as Staircase keeps them: a Welcome already sealed to one of these
+     * packages (taken just before the withdrawal) must still open. True when anything was withdrawn.
+     */
+    private suspend fun replaceUnproven(mine: List<AvailableKeyPackage>): Boolean {
+        if (proofSigner == null) return false
+        val unproven = mine.filter { kp -> bundleFor(kp.keyPackageRef)?.let { !CordnAccountIdentityProof.isConfirmed(it.keyPackage.leafNode) } == true }
+        if (unproven.isEmpty()) return false
+        coordinator.removeKeyPackages(unproven.map { it.keyPackageRef })
+        invalidate()
+        return true
     }
 
     /**
@@ -430,11 +458,26 @@ class CordnKeyPackages(
         return publishNew(lastResort = true).keyPackageRef
     }
 
-    /** A fresh bundle carrying this account's cordn credential. */
-    private fun generate(lastResort: Boolean): KeyPackageBundle {
+    /** A fresh bundle carrying this account's cordn credential, and its proof when it can sign one. */
+    private suspend fun generate(lastResort: Boolean): KeyPackageBundle {
+        val identity = CordnCredential.of(accountPubKey).identity
+        val keyPackageExtensions = if (lastResort) listOf(CordnGroupPolicy.lastResortExtension()) else emptyList()
+        if (proofSigner != null) {
+            // The keypair first, so the account can sign over its public half before the leaf
+            // is minted from both. The leaf carries an app_data_dictionary, so it lists 0x0006.
+            val leaf = CordnAccountIdentityProof.newLeafIdentity(proofSigner)
+            return MlsGroup.createKeyPackage(
+                identity,
+                MlsCipherSuite.DEFAULT,
+                CordnGroupPolicy,
+                SignatureKeyPair(leaf.keyPair.privateKey, leaf.keyPair.publicKey),
+                leafExtensions = leaf.leafExtensions,
+                capabilities = CordnAccountIdentityProof.leafCapabilities(),
+                keyPackageExtensions = keyPackageExtensions,
+            )
+        }
         // A scratch group only to reach the engine's KeyPackage builder; it is
         // never joined, committed to, or stored.
-        val identity = CordnCredential.of(accountPubKey).identity
         val scratch = MlsGroup.create(identity, policy = CordnGroupPolicy)
         return scratch.createKeyPackage(
             identity = identity,
@@ -443,7 +486,7 @@ class CordnKeyPackages(
             // for the same reason; it is a dead parameter, not a key we are
             // failing to supply.
             signingKey = ByteArray(0),
-            keyPackageExtensions = if (lastResort) listOf(CordnGroupPolicy.lastResortExtension()) else emptyList(),
+            keyPackageExtensions = keyPackageExtensions,
             // A last-resort package carries its marker inside app_data_dictionary
             // (0x0006), so its leaf has to say it understands that carrier.
             // CordnGroupPolicy has had the right set for this all along and

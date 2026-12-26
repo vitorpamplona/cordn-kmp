@@ -23,6 +23,7 @@ package com.vitorpamplona.cordn.client
 import com.vitorpamplona.cordn.spec00Coordinator.AvailableKeyPackage
 import com.vitorpamplona.cordn.spec00Coordinator.ConsumedJoinRequestRef
 import com.vitorpamplona.cordn.spec00Coordinator.ConsumedWelcomeRef
+import com.vitorpamplona.cordn.spec00Coordinator.CoordinatorRefusedException
 import com.vitorpamplona.cordn.spec00Coordinator.GroupMessage
 import com.vitorpamplona.cordn.spec00Coordinator.ICoordinator
 import com.vitorpamplona.cordn.spec00Coordinator.JoinRequest
@@ -32,6 +33,8 @@ import com.vitorpamplona.cordn.spec00Coordinator.PublishedKeyPackage
 import com.vitorpamplona.cordn.spec00Coordinator.TakenKeyPackage
 import com.vitorpamplona.quartz.nip01Core.core.Event
 import com.vitorpamplona.quartz.nip01Core.core.HexKey
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 
 /**
@@ -111,6 +114,9 @@ class FakeCoordinator(
     /** Fails the next `msg_post` without storing it: the post never landed. */
     var failNextPost = false
 
+    /** Refuses the next `msg_post` with a JSON-RPC error: the coordinator said no. */
+    var refuseNextPost = false
+
     /** Stores the next `msg_post` and then fails it: it landed, and the answer was lost. */
     var storeThenFailNextPost = false
 
@@ -140,6 +146,21 @@ class FakeCoordinator(
 
     /** Virtual milliseconds every `msg_post` takes, so concurrent callers interleave. */
     var postDelayMs = 0L
+
+    /**
+     * Sequences the next `msg_post` and then never answers it: a coordinator that took the post
+     * and whose answer the transport never hands back.
+     */
+    var storeThenHangNextPost = false
+
+    /** Virtual milliseconds every `msg_fetch_many` takes: a coordinator slow to answer. */
+    var fetchDelayMs = 0L
+
+    /** Keeps the next `msg_sub_many` open after its replay until this completes, as a live stream stays open. */
+    var holdSubscription: CompletableDeferred<Unit>? = null
+
+    /** Holds every `tools/list` until this completes: a coordinator that never says what it has. */
+    var holdToolList: CompletableDeferred<Unit>? = null
 
     /** How many messages one `msg_fetch_many` returns at most, as a real coordinator pages. */
     var pageSize = Int.MAX_VALUE
@@ -267,6 +288,10 @@ class FakeCoordinator(
             beforeNextPost = null
             it()
         }
+        if (refuseNextPost) {
+            refuseNextPost = false
+            throw CoordinatorRefusedException("msg_post failed: group is read-only", -32000)
+        }
         if (failNextPost) {
             failNextPost = false
             throw IllegalStateException("msg_post failed")
@@ -280,12 +305,17 @@ class FakeCoordinator(
             storeThenFailNextPost = false
             throw IllegalStateException("msg_post timed out")
         }
+        if (storeThenHangNextPost) {
+            storeThenHangNextPost = false
+            awaitCancellation()
+        }
         // The `at` it was filed under, which a fetch reports too.
         return PostedMessage(gid, assigned, at)
     }
 
     override suspend fun fetchMessages(cursors: Map<String, Long?>): List<GroupMessage> {
         record("msg_fetch_many")
+        if (fetchDelayMs > 0) delay(fetchDelayMs)
         return cursors.entries
             .flatMap { (gid, after) -> streams[gid].orEmpty().filter { it.cursor > (after ?: 0L) } }
             .sortedBy { it.cursor }
@@ -299,5 +329,15 @@ class FakeCoordinator(
     ) {
         record("msg_sub_many")
         fetchMessages(cursors).forEach(onMessage)
+        holdSubscription?.let {
+            holdSubscription = null
+            it.await()
+        }
+    }
+
+    override suspend fun supportsLiveSignals(): Boolean {
+        record("tools/list")
+        holdToolList?.await()
+        return false
     }
 }
