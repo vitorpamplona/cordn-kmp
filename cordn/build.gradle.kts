@@ -1,5 +1,6 @@
 import com.vanniktech.maven.publish.KotlinMultiplatform
 import com.vanniktech.maven.publish.SourcesJar
+import org.jetbrains.kotlin.gradle.ExperimentalWasmDsl
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import org.jetbrains.kotlin.gradle.targets.native.tasks.KotlinNativeTest
 
@@ -47,6 +48,15 @@ kotlin {
     iosSimulatorArm64()
     macosArm64()
     linuxX64()
+
+    // The web target. Node runs its tests; a browser app consumes the same klib.
+    // Mocha's default timeout is 2 s a test, too short for the MLS and media crypto tests.
+    @OptIn(ExperimentalWasmDsl::class)
+    wasmJs {
+        nodejs {
+            testTask { useMocha { timeout = "600s" } }
+        }
+    }
 
     applyDefaultHierarchyTemplate()
 
@@ -109,7 +119,7 @@ kotlin {
     }
 }
 
-// JVM-only APIs must not reach the source sets Apple and Linux compile.
+// JVM-only APIs must not reach the source sets Apple, Linux and the web compile.
 apply(from = rootProject.file("gradle/kmp-purity.gradle.kts"))
 
 mavenPublishing {
@@ -133,7 +143,7 @@ mavenPublishing {
 
     pom {
         name = "cordn: MLS group messaging over an MCP coordinator for Kotlin Multiplatform"
-        description = "cordn (MLS over a ContextVM/MCP coordinator) on Quartz and mls-kmp for JVM, Android, iOS, macOS & Linux"
+        description = "cordn (MLS over a ContextVM/MCP coordinator) on Quartz and mls-kmp for JVM, Android, iOS, macOS, Linux & Wasm"
         inceptionYear = "2026"
         url = "https://github.com/vitorpamplona/cordn-kmp/"
         licenses {
