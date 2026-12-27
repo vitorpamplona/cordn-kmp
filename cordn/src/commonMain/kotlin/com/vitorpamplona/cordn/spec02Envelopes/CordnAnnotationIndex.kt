@@ -100,7 +100,7 @@ data class CordnDeliveredMessage(
  *   the stored message is a mismatch, not a match with a typo.
  * - **Pins are any-member.** Deliberately, and matching the reference client:
  *   pinning is a shared act in a group where `admin_pubkeys` is usually empty
- *   (`spec/01.md` — an empty admin set means egalitarian, permanently).
+ *   (`spec/01.md` — an empty admin set means egalitarian).
  * - **Deletion beats edit.** A deleted message stops accepting edits, so a
  *   late edit cannot resurrect text its author already withdrew. That is why
  *   deletions are folded before edits and the order is load-bearing.

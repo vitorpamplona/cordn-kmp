@@ -30,6 +30,7 @@ import com.vitorpamplona.cordn.spec02Envelopes.CordnEnvelope
 import com.vitorpamplona.cordn.spec03Payloads.SealedPayload
 import com.vitorpamplona.cordn.sync.EchoState
 import com.vitorpamplona.cordn.sync.GroupCursor
+import com.vitorpamplona.mls.framing.WireFormat
 import com.vitorpamplona.mls.group.MlsGroup
 import com.vitorpamplona.mls.messages.KeyPackageBundle
 import com.vitorpamplona.quartz.nip01Core.core.Event
@@ -144,11 +145,11 @@ class CordnCommitLifecycleTest {
             val g = aliceAndBob()
             val mediaKeyAtOne = CordnMediaEncryption.mediaKey(g.bob.group(gid)!!)
 
-            // Alice renames; Bob has not caught up and sends at epoch 1. The
-            // coordinator sequences his message after her Commit.
-            g.alice.updateGroupMetadata(gid) { it.copy(name = "renamed") }
-            assertEquals(2L, g.alice.group(gid)!!.epoch)
+            // Bob reads to the end and seals at epoch 1; Alice's rename lands while his post is
+            // on its way, so the coordinator sequences his message after her Commit.
+            g.bobCoordinator.beforeNextPost = { g.alice.updateGroupMetadata(gid) { it.copy(name = "renamed") } }
             g.bob.send(gid, "lagging")
+            assertEquals(2L, g.alice.group(gid)!!.epoch)
 
             val delivered = mutableListOf<CordnGroupManager.Delivery>()
             g.alice.catchUp { delivered += it }
@@ -166,7 +167,7 @@ class CordnCommitLifecycleTest {
     fun `a former-epoch read is not proof of being current`() =
         runTest {
             val g = aliceAndBob()
-            g.alice.updateGroupMetadata(gid) { it.copy(name = "renamed") }
+            g.bobCoordinator.beforeNextPost = { g.alice.updateGroupMetadata(gid) { it.copy(name = "renamed") } }
             g.bob.send(gid, "lagging")
             // Something no key of Alice's opens: the mark goes up.
             g.coordinator.inject(gid, Base64.encode(ByteArray(64) { 7 }))
@@ -730,5 +731,59 @@ class CordnCommitLifecycleTest {
 
             assertTrue(delivered.none { it is CordnGroupManager.Delivery.Message }, "shown: $delivered")
             assertTrue(g.alice.storedMessages(gid).isEmpty())
+        }
+
+    @Test
+    fun `an epoch advance names who committed it`() =
+        runTest {
+            // cordn-web words its system rows "X added Y", "X renamed the group": a timeline
+            // can only do the same if the delivery says who X was.
+            val g = aliceAndBob()
+            g.alice.updateGroupMetadata(gid) { it.copy(name = "renamed") }
+
+            val delivered = mutableListOf<CordnGroupManager.Delivery>()
+            g.bob.catchUp { delivered += it }
+
+            val advanced = delivered.filterIsInstance<CordnGroupManager.Delivery.EpochAdvanced>().single()
+            assertEquals(2L, advanced.epoch)
+            assertEquals(alice, advanced.committer, "the member whose Commit it was")
+        }
+
+    @Test
+    fun `a private-framed commit, as cordn-web sends them, names its committer too`() =
+        runTest {
+            val g = aliceAndBob()
+            // Alice's device as cordn-web would commit from it: a private-framed Commit, sealed
+            // under the epoch it leaves.
+            val aliceGroup = MlsGroup.restore(g.alice.group(gid)!!.saveState(), CordnGroupPolicy)
+            val key = SealedPayload.applicationKey(aliceGroup)
+            val commit = aliceGroup.commit(wireFormat = WireFormat.PRIVATE_MESSAGE)
+            g.coordinator.inject(gid, SealedPayload.seal(commit.framedCommitBytes, key))
+
+            val delivered = mutableListOf<CordnGroupManager.Delivery>()
+            g.bob.catchUp { delivered += it }
+
+            val advanced = delivered.filterIsInstance<CordnGroupManager.Delivery.EpochAdvanced>().single()
+            assertEquals(2L, advanced.epoch)
+            assertEquals(alice, advanced.committer)
+        }
+
+    @Test
+    fun `an epoch advance is delivered before the commit it made lost`() =
+        runTest {
+            // A timeline that refreshes on the first delivery of a Commit must see the advance,
+            // with its committer, before the "change lost" that advance caused.
+            val g = aliceAndBob()
+            g.coordinator.failNextPost = true
+            assertFailsWith<CordnGroupException> { g.alice.updateGroupMetadata(gid) { it.copy(name = "alice's") } }
+            g.bob.updateGroupMetadata(gid) { it.copy(name = "bob's") }
+
+            val delivered = mutableListOf<CordnGroupManager.Delivery>()
+            g.alice.deliveryListener = { delivered += it }
+            g.alice.catchUp { delivered += it }
+
+            val order = delivered.filter { it is CordnGroupManager.Delivery.EpochAdvanced || it is CordnGroupManager.Delivery.CommitLost }
+            assertEquals(listOf("EpochAdvanced", "CommitLost"), order.map { it::class.simpleName }, "delivered: $delivered")
+            assertEquals(bob, (order.first() as CordnGroupManager.Delivery.EpochAdvanced).committer)
         }
 }

@@ -234,6 +234,12 @@ object CordnPolls {
         }
     }
 
+    /** Whether [question] is one [pollTags] takes: safe display text of at most [MAX_QUESTION_BYTES]. */
+    fun isValidQuestion(question: String): Boolean = CordnCalendar.isSafeDisplayText(question, MAX_QUESTION_BYTES)
+
+    /** Whether [label] is an option [pollTags] takes: safe display text of at most [MAX_OPTION_BYTES]. */
+    fun isValidOption(label: String): Boolean = CordnCalendar.isSafeDisplayText(label, MAX_OPTION_BYTES)
+
     /** Kind 1068 tags for a poll whose options get the ids `0`, `1`, … in order, as cordn-web's do. */
     fun pollTags(
         question: String,

@@ -25,6 +25,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
 
 /**
  * [CordnPolls.tally]'s deadline, judged as cordn-web's `buildPollTally` judges it: by when the
@@ -136,5 +137,14 @@ class CordnPollsTest {
         assertEquals(listOf(0, 1), index.tallyOf(poll.id, bob, endsAt)!!.options.map { it.votes })
         assertEquals(listOf(1, 1, 1), index.tallyOf(second.id, alice, endsAt)!!.options.map { it.votes })
         assertEquals(null, index.tallyOf("ee".repeat(32), alice, endsAt))
+    }
+
+    @Test
+    fun theTextChecksAgreeWithWhatPollTagsTakes() {
+        assertTrue(CordnPolls.isValidQuestion("Lunch?"))
+        assertTrue(CordnPolls.isValidOption("Pizza"))
+        assertFalse(CordnPolls.isValidQuestion(""))
+        assertFalse(CordnPolls.isValidOption("x".repeat(CordnPolls.MAX_OPTION_BYTES + 1)))
+        assertFalse(CordnPolls.isValidOption("evil\u202Etext"))
     }
 }

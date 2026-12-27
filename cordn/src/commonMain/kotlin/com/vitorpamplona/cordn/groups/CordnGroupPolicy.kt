@@ -69,8 +69,10 @@ import com.vitorpamplona.quartz.nip01Core.core.toHexKey
  * types and nothing else: an Update, a SelfRemove or a PSK from any member
  * stays allowed, so nobody can be trapped in a group they may not leave.
  *
- * Egalitarian mode is a permanent choice, not a bootstrap window: an empty
+ * Egalitarian mode is not a bootstrap window that closes by itself: an empty
  * list means every member administers, so the gate opens rather than closes.
+ * Administering includes the metadata, so any member of an egalitarian group may
+ * name admins, and from that Commit on the gate applies.
  */
 object CordnGroupPolicy : MlsGroupPolicy {
     /**

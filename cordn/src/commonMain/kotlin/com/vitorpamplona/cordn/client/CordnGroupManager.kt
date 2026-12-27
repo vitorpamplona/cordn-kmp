@@ -22,6 +22,11 @@ package com.vitorpamplona.cordn.client
 
 import com.vitorpamplona.cordn.appEncryptedMedia.CordnMediaEncryption
 import com.vitorpamplona.cordn.appGroupRef.CordnGroupRef
+import com.vitorpamplona.cordn.appLiveSignals.CordnLiveKinds
+import com.vitorpamplona.cordn.appLiveSignals.CordnLiveRoster
+import com.vitorpamplona.cordn.appLiveSignals.CordnLiveSignalCodec
+import com.vitorpamplona.cordn.appLiveSignals.CordnLiveState
+import com.vitorpamplona.cordn.groups.CordnAccountIdentityProof
 import com.vitorpamplona.cordn.groups.CordnCredential
 import com.vitorpamplona.cordn.groups.CordnGroupPolicy
 import com.vitorpamplona.cordn.spec00Coordinator.ConsumedJoinRequestRef
@@ -29,6 +34,7 @@ import com.vitorpamplona.cordn.spec00Coordinator.ConsumedWelcomeRef
 import com.vitorpamplona.cordn.spec00Coordinator.ICoordinator
 import com.vitorpamplona.cordn.spec00Coordinator.JoinRequest
 import com.vitorpamplona.cordn.spec00Coordinator.KeyPackagePublication
+import com.vitorpamplona.cordn.spec00Coordinator.LiveFrame
 import com.vitorpamplona.cordn.spec00Coordinator.TakenKeyPackage
 import com.vitorpamplona.cordn.spec01GroupMetadata.CordnGroupMetadata
 import com.vitorpamplona.cordn.spec02Envelopes.CordnApplicationMessage
@@ -43,10 +49,13 @@ import com.vitorpamplona.cordn.sync.EchoState
 import com.vitorpamplona.cordn.sync.GroupCursor
 import com.vitorpamplona.cordn.sync.Ingestion
 import com.vitorpamplona.cordn.sync.PendingEpochOperation
+import com.vitorpamplona.crypto.random.RandomInstance
 import com.vitorpamplona.mls.codec.TlsReader
 import com.vitorpamplona.mls.framing.ContentType
 import com.vitorpamplona.mls.framing.MlsMessage
 import com.vitorpamplona.mls.framing.PrivateMessage
+import com.vitorpamplona.mls.framing.PublicMessage
+import com.vitorpamplona.mls.framing.SenderType
 import com.vitorpamplona.mls.framing.WireFormat
 import com.vitorpamplona.mls.group.MlsGroup
 import com.vitorpamplona.mls.group.MlsGroupState
@@ -54,12 +63,15 @@ import com.vitorpamplona.mls.group.StagedCommitState
 import com.vitorpamplona.mls.messages.CommitResult
 import com.vitorpamplona.mls.messages.KeyPackageBundle
 import com.vitorpamplona.quartz.nip01Core.core.HexKey
+import com.vitorpamplona.quartz.nip01Core.core.toHexKey
+import com.vitorpamplona.quartz.nip01Core.signers.NostrSigner
 import com.vitorpamplona.quartz.utils.Log
 import com.vitorpamplona.quartz.utils.TimeUtils
 import com.vitorpamplona.quartz.utils.concurrent.ConcurrentMap
 import com.vitorpamplona.quartz.utils.concurrent.PlatformLock
 import com.vitorpamplona.quartz.utils.concurrent.withLock
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -69,6 +81,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.concurrent.Volatile
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.io.encoding.Base64
@@ -118,6 +132,11 @@ class CordnGroupManager(
     val health: CoordinatorHealth = CoordinatorHealth(),
     /** Seconds. Injected so tests are not at the mercy of the wall clock. */
     private val clock: () -> Long = { TimeUtils.now() },
+    /**
+     * The account's signer, for the account identity proof in the leaf of every group this
+     * creates ([CordnAccountIdentityProof]) and for [ensureOwnLeafProof]. Null writes none.
+     */
+    private val proofSigner: NostrSigner? = null,
 ) : CordnSyncSource {
     /** Each group this manager holds, with what is cached and saved of it. */
     private val groups = ConcurrentMap<String, Slot>()
@@ -137,6 +156,9 @@ class CordnGroupManager(
     /** Set by [close]: every group operation refuses from then on. */
     @Volatile
     private var closed = false
+
+    /** Whether [close] has run: a manager the registry replaced, which nothing should use. */
+    val isClosed: Boolean get() = closed
 
     /** Guards [pendingRetirements] and [pendingRequestRetirements], which every group shares. */
     private val retirementLock = PlatformLock()
@@ -205,7 +227,25 @@ class CordnGroupManager(
             override val gid: String,
             val cursor: Long,
             val epoch: Long,
-        ) : Delivery
+            /**
+             * Who committed it: the member at the Commit's sender leaf, read off the tree it was
+             * sent from. Null when the sender's leaf names no cordn identity (an external commit).
+             * What lets a timeline say "Alice added Bob" rather than only "Bob is now in the group".
+             */
+            val committer: HexKey? = null,
+        ) : Delivery {
+            /** The 1.7 constructor, kept so code compiled against it still links. */
+            @Deprecated("Use the primary constructor.", level = DeprecationLevel.HIDDEN)
+            constructor(gid: String, cursor: Long, epoch: Long) : this(gid, cursor, epoch, null)
+
+            /** The 1.7 `copy`, kept so code compiled against it still links. */
+            @Deprecated("Use copy with committer.", level = DeprecationLevel.HIDDEN)
+            fun copy(
+                gid: String = this.gid,
+                cursor: Long = this.cursor,
+                epoch: Long = this.epoch,
+            ): EpochAdvanced = EpochAdvanced(gid, cursor, epoch, committer)
+        }
 
         /** Our own message coming back, already accounted for. */
         data class Echo(
@@ -416,9 +456,15 @@ class CordnGroupManager(
             withGroup(gid) {
                 requireRestorable(gid)
                 require(groups[gid] == null) { "already in a group with gid $gid" }
+                // The creator's own leaf needs its proof from the start: it can only be added
+                // later by a commit of ours.
+                val leaf = proofSigner?.let { CordnAccountIdentityProof.newLeafIdentity(it) }
                 val group =
                     MlsGroup.create(
                         identity = CordnCredential.of(accountPubKey).identity,
+                        signingKey = leaf?.keyPair?.privateKey,
+                        leafExtensions = leaf?.leafExtensions ?: emptyList(),
+                        capabilities = if (leaf != null) CordnAccountIdentityProof.leafCapabilities() else CordnGroupPolicy.defaultLeafCapabilities,
                         policy = CordnGroupPolicy,
                         initialExtensions = listOf(metadata.toExtension()),
                         // See [gidFrom]: this is what lets a joiner -- ours or theirs --
@@ -630,6 +676,65 @@ class CordnGroupManager(
                     it.stageCommit()
                 }
             RemovalResult(gid, targetPubKey, committed.cursor)
+        }
+    }
+
+    /**
+     * Deletes [gid] from this device: its MLS state, cursor and stored messages. Sends [goodbye]
+     * first when given, as a normal message the others read.
+     *
+     * The account stays a member, as it does when Staircase deletes a chat "from this device":
+     * cordn has no self-removal ([removeMember]), so leaving for good is an admin removing us.
+     * Nothing is committed, and the others see no change but the goodbye. Our leaf stays in their
+     * tree and the coordinator keeps the stream; a later invitation (a new Welcome) brings the
+     * group back.
+     */
+    suspend fun forgetGroup(
+        gid: String,
+        goodbye: String? = null,
+    ) {
+        if (!goodbye.isNullOrBlank()) send(gid, goodbye)
+        withGroup(gid) {
+            requireSlot(gid)
+            groups.remove(gid)
+            store.deleteGroup(gid)
+        }
+        publishGids()
+    }
+
+    /**
+     * Each member account of [gid] and whether Staircase would show its key as confirmed: every
+     * leaf of that account carries a valid account identity proof ([CordnAccountIdentityProof]).
+     * Empty for a group this manager does not hold.
+     */
+    fun confirmedMembers(gid: String): Map<HexKey, Boolean> = group(gid)?.let { CordnAccountIdentityProof.confirmedMembers(it) } ?: emptyMap()
+
+    /**
+     * Writes the account identity proof into our own leaf in [gid] when it has none, with one
+     * commit that changes nothing else. Our signature key is kept, so the proof is over the key
+     * the leaf already has. For groups made or joined before leaves carried proofs; Staircase
+     * does the same on its next own commit.
+     *
+     * @return true when a commit was made; false when the leaf already had a proof, or there is
+     *   no signer to make one.
+     */
+    suspend fun ensureOwnLeafProof(gid: String): Boolean {
+        val signer = proofSigner ?: return false
+        return withGroup(gid) {
+            if (CordnAccountIdentityProof.ownLeafConfirmed(requireGroup(gid))) return@withGroup false
+            prepareToCommit(gid)
+            val current = requireGroup(gid)
+            if (CordnAccountIdentityProof.ownLeafConfirmed(current)) return@withGroup false
+            val ownLeaf = current.members().first { it.first == current.leafIndex }.second
+            val proof = CordnAccountIdentityProof.create(signer, ownLeaf.signatureKey)
+            stageAndPost(gid) { group ->
+                group.advertiseInNextCommit(
+                    CordnAccountIdentityProof.leafCapabilities(ownLeaf.capabilities),
+                    CordnAccountIdentityProof.withProof(ownLeaf.extensions, proof),
+                )
+                group.stageCommit()
+            }
+            true
         }
     }
 
@@ -1008,6 +1113,200 @@ class CordnGroupManager(
         val state = slot.group.saveState()
         slot.group = MlsGroup.restore(state.copy(pendingProposals = state.pendingProposals.filter { it.authenticatedContentBytes != null }), CordnGroupPolicy)
         slot.dirty = true
+    }
+
+    /** The groups the open [subscribe] stream covers, empty while none is open. */
+    @Volatile
+    private var streamGids: Set<String> = emptySet()
+
+    /** When ([clock]) the open stream last handed a record on, ingested. */
+    @Volatile
+    private var streamDeliveredAt: Long = Long.MIN_VALUE
+
+    /**
+     * Whether [gid]'s live stream is open and delivered within [LIVE_WINDOW_SECONDS], which is
+     * the only case a send skips its catch-up (Staircase's `WatchDriver.isLive`). Counted when a
+     * record is ingested, not when it arrives: one still queued means we are not current.
+     */
+    fun isLive(gid: String): Boolean = gid in streamGids && clock() - streamDeliveredAt < LIVE_WINDOW_SECONDS
+
+    /**
+     * Reads [gid] to its end before a send seals, unless [isLive]. Runs under [gid]'s lock.
+     *
+     * Sealing at the last epoch this device read loses the message for whoever joined since,
+     * so a catch-up that fails or does not answer within [SEND_CATCH_UP_MS] sends nothing
+     * ([CordnGroupException.Reason.CATCH_UP_FAILED]), as Staircase's `sendLocked` does, and a
+     * group that has failed to open [SEND_BEHIND_RUN] payloads in a row holds its sends
+     * ([CordnGroupException.Reason.BEHIND]). A one-shot client is never live, so it always reads.
+     */
+    private suspend fun catchUpBeforeSend(gid: String) {
+        if (!isLive(gid)) {
+            try {
+                withTimeout(SEND_CATCH_UP_MS) { readToTheEnd(gid) }
+            } catch (e: TimeoutCancellationException) {
+                throw CordnGroupException("$gid did not answer a catch-up within ${SEND_CATCH_UP_MS}ms, so nothing was sent", CordnGroupException.Reason.CATCH_UP_FAILED, e)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                throw CordnGroupException("$gid could not be read to its end, so nothing was sent: ${e.message}", CordnGroupException.Reason.CATCH_UP_FAILED, e)
+            }
+        }
+        val unopenable = sync.inbox(gid).unopenable
+        if (unopenable >= SEND_BEHIND_RUN) {
+            throw CordnGroupException(
+                "$gid has $unopenable payloads in a row this device could not open; it may be behind, so nothing was sent",
+                CordnGroupException.Reason.BEHIND,
+            )
+        }
+    }
+
+    // ---- own posts in doubt -------------------------------------------------
+
+    /** Sealed bytes of our own posts whose answer was lost, by group: what [ingest] recognises. */
+    private val expectedOwn = mutableMapOf<String, MutableMap<String, CordnEnvelope>>()
+
+    /** Our own posts in doubt that the stream has since carried, by group and envelope id. */
+    private val landedOwn = mutableMapOf<String, MutableMap<HexKey, CordnDeliveredMessage>>()
+
+    /**
+     * Tells this manager that [sealedBase64], sealed from [envelope], may be on [gid]'s stream
+     * already: a post whose answer was lost, or one a run that died had made. Read off the stream,
+     * it is recorded as our own message (stored, not opened, and not counted as a payload this
+     * device could not open), and [landed] then reports it.
+     */
+    suspend fun expectOwnMessage(
+        gid: String,
+        sealedBase64: String,
+        envelope: CordnEnvelope,
+    ) = withGroup(gid) {
+        expectedOwn.getOrPut(gid) { mutableMapOf() }[sealedBase64] = envelope
+    }
+
+    /**
+     * Our message [envelopeId] in [gid], if it is known to have landed: read back off the stream
+     * after [expectOwnMessage], or already in the group's stored history.
+     */
+    suspend fun landed(
+        gid: String,
+        envelopeId: HexKey,
+    ): CordnDeliveredMessage? =
+        withGroup(gid) {
+            landedOwn[gid]?.get(envelopeId)
+                ?: groups[gid]?.pendingMessages?.firstOrNull { it.envelope.id == envelopeId }
+        } ?: store.loadMessages(gid).lastOrNull { it.envelope.id == envelopeId }
+
+    /** Forgets what [expectOwnMessage] and [landed] held for [envelopeId] once its queue entry is settled. */
+    suspend fun forgetOwnMessage(
+        gid: String,
+        envelopeId: HexKey,
+    ) = withGroup(gid) {
+        landedOwn[gid]?.remove(envelopeId)
+        expectedOwn[gid]?.values?.removeAll { it.id == envelopeId }
+    }
+
+    /**
+     * Reads [gid] to its end, within [timeoutMs]: what settles a post in doubt before it is sent
+     * again. Throws when the read fails or does not finish; a failed read proves nothing.
+     */
+    suspend fun readToEnd(
+        gid: String,
+        timeoutMs: Long = SEND_CATCH_UP_MS,
+    ) {
+        try {
+            withTimeout(timeoutMs) { withGroup(gid) { readToTheEnd(gid) } }
+        } catch (e: TimeoutCancellationException) {
+            throw CordnGroupException("$gid did not answer a catch-up within ${timeoutMs}ms", CordnGroupException.Reason.CATCH_UP_FAILED, e)
+        }
+    }
+
+    // ---- live signals (draft live-signals.md) -----------------------------
+
+    /**
+     * This app process's live session: what tells this device's signals from a linked device's
+     * on the same leaf. Random, in memory, never stored.
+     */
+    val liveSession: String = RandomInstance.bytes(8).toHexKey()
+
+    /** Who is online and typing in each group, from the signals heard on the live stream. */
+    val liveRoster = CordnLiveRoster(accountPubKey, clock)
+
+    /** Null until the coordinator's tool list was read; a failed read is not remembered. */
+    @Volatile
+    private var liveSupported: Boolean? = null
+
+    /**
+     * Whether this coordinator has live signals. Where it does not, nothing is posted, the stream
+     * is opened without `include_live`, and nothing is an error: the coordinator's health is not
+     * touched either way.
+     */
+    suspend fun liveSignalsSupported(): Boolean =
+        liveSupported ?: try {
+            coordinator.supportsLiveSignals().also { liveSupported = it }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.d(TAG) { "could not read ${config.pubKey.take(8)}'s tools: ${e.message}" }
+            false
+        }
+
+    /** A group's live-signal keys at one epoch: what seals ours and opens theirs without the group's lock. */
+    private class LiveKeys(
+        val epoch: Long,
+        val exporter: ByteArray,
+        val signingKey: ByteArray,
+        val signatureKeys: Map<HexKey, List<ByteArray>>,
+    )
+
+    private val liveKeys = ConcurrentMap<String, LiveKeys>()
+
+    /** Re-derives [gid]'s [LiveKeys] when its epoch moved. Runs under [gid]'s lock, at the end of every operation. */
+    private fun refreshLiveKeys(gid: String) {
+        try {
+            val slot = groups[gid]
+            val group = slot?.group
+            if (slot == null || group == null || !group.isLocalMember()) {
+                liveKeys.remove(gid)
+                return
+            }
+            if (liveKeys[gid]?.epoch == group.epoch) return
+            val signatureKeys = mutableMapOf<HexKey, MutableList<ByteArray>>()
+            group.members().forEach { (_, leaf) -> CordnCredential.identityOrNull(leaf)?.let { signatureKeys.getOrPut(it) { mutableListOf() } += leaf.signatureKey } }
+            liveKeys[gid] = LiveKeys(group.epoch, keysOf(slot).payload, group.saveState().signingPrivateKey, signatureKeys)
+        } catch (e: Exception) {
+            liveKeys.remove(gid)
+            Log.d(TAG) { "no live keys for $gid: ${e.message}" }
+        }
+    }
+
+    /**
+     * Posts [state] to [gid]'s open streams, sealed under the group's current epoch. Nothing like
+     * a message send: no catch-up, no record, no retry, and the group's lock is not held across
+     * the network. False when it did not go (no live signals here, not a member, a failed post),
+     * which the next renewal makes up for.
+     */
+    suspend fun sendLive(
+        gid: String,
+        state: CordnLiveState,
+    ): Boolean {
+        if (closed || groups[gid] == null || !liveSignalsSupported()) return false
+        return try {
+            val keys = liveKeys[gid] ?: withGroup(gid) { liveKeys[gid] } ?: return false
+            val envelope = CordnLiveSignalCodec.build(gid, accountPubKey, liveSession, state, clock(), keys.signingKey)
+            coordinator.postLive(gid, CordnLiveSignalCodec.seal(keys.exporter, envelope))
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.d(TAG) { "live ${state.state} in $gid did not go: ${e.message}" }
+            false
+        }
+    }
+
+    /** A live frame off the stream: opened with the cached keys, or dropped without a trace. */
+    private fun hearLive(frame: LiveFrame) {
+        val keys = liveKeys[frame.gid] ?: return
+        val signal = CordnLiveSignalCodec.open(keys.exporter, frame.gid, frame.sealedBase64) { keys.signatureKeys[it].orEmpty() } ?: return
+        liveRoster.accept(signal)
     }
 
     /** Whether [gid] has seen payloads it could not open, or Commits it could not apply, since the last one it read at its epoch. */
@@ -1424,6 +1723,12 @@ class CordnGroupManager(
      * guessed one would put your own message in the wrong place until the
      * echo corrected it.
      *
+     * It reads the group to its end first unless its live stream just proved it current
+     * ([isLive]), and sends nothing when that read fails or times out
+     * ([CordnGroupException.Reason.CATCH_UP_FAILED]) or the group looks behind
+     * ([CordnGroupException.Reason.BEHIND]): sealed at an epoch the others have left, a message
+     * is unreadable to everyone who joined since. A post the coordinator refused is not retried.
+     *
      * The ratchet step that sealed it is saved **before** the post: a restart that had not
      * saved it would seal the next message under the same key and nonce. After a successful
      * post nothing throws: the message is out, and a failed save of its record is retried by the
@@ -1434,13 +1739,57 @@ class CordnGroupManager(
         content: String,
         kind: Int = CHAT_KIND,
         tags: Array<Array<String>> = emptyArray(),
+    ): CordnDeliveredMessage = send(gid, content, kind, tags, createdAt = null, onSealed = null)
+
+    /** [send] for a queue, without an epoch to keep: the five-argument form older callers use. */
+    suspend fun send(
+        gid: String,
+        content: String,
+        kind: Int,
+        tags: Array<Array<String>>,
+        createdAt: Long?,
+        onSealed: (suspend (CordnSealedSend) -> Unit)?,
+    ): CordnDeliveredMessage = send(gid, content, kind, tags, createdAt, sealAtEpoch = null, onSealed)
+
+    /**
+     * [send], for a queue that may send one message more than once ([CordnOutbox]).
+     *
+     * [createdAt] keeps the envelope's time from the first attempt, so every attempt seals the
+     * same envelope id: a reader that already has one copy drops the next. [onSealed] runs once
+     * the message is sealed and saved and before it is posted, with the bytes that will travel:
+     * the only way to tell later whether a post whose answer was lost did land
+     * ([expectOwnMessage]). A throw from it sends nothing.
+     *
+     * [sealAtEpoch], for a message whose attachment was encrypted under one epoch's key: it is
+     * sealed only at that epoch, and once the catch-up has moved the group past it nothing is
+     * sent and [CordnGroupException.Reason.EPOCH_MOVED] is thrown, since every reader would
+     * derive the file's key from the newer epoch and fail to open it.
+     */
+    suspend fun send(
+        gid: String,
+        content: String,
+        kind: Int,
+        tags: Array<Array<String>>,
+        createdAt: Long?,
+        sealAtEpoch: Long?,
+        onSealed: (suspend (CordnSealedSend) -> Unit)?,
     ): CordnDeliveredMessage =
         withGroup(gid) {
+            require(!CordnLiveKinds.isLive(kind)) { "kind $kind is a live signal and never travels as a stored message" }
+            requireSlot(gid)
+            catchUpBeforeSend(gid)
+            // The catch-up may have applied our removal.
             val slot = requireSlot(gid)
+            if (sealAtEpoch != null && slot.group.epoch != sealAtEpoch) {
+                throw CordnGroupException(
+                    "the group is at epoch ${slot.group.epoch}, past the epoch $sealAtEpoch this message's attachment was sealed for",
+                    CordnGroupException.Reason.EPOCH_MOVED,
+                )
+            }
             val envelope =
                 CordnEnvelope.build(
                     pubKey = accountPubKey,
-                    createdAt = clock(),
+                    createdAt = createdAt ?: clock(),
                     kind = kind,
                     tags = tags,
                     content = content,
@@ -1451,8 +1800,15 @@ class CordnGroupManager(
             val mediaKey = keysOf(slot).media
             slot.dirty = true
             persist(gid)
+            onSealed?.invoke(CordnSealedSend(gid, envelope, sealed))
 
+            // Until the post answers, its echo is ours: a post whose answer is lost may still be
+            // sequenced, and the stream must not read it as a payload this device could not open.
+            // Registered here, under the group's lock, so no stream can read it first.
+            val expected = expectedOwn.getOrPut(gid) { mutableMapOf() }
+            expected[sealed] = envelope
             val posted = call { sync.postMessage(gid, sealed) }
+            expected.remove(sealed)
             // Our own message never arrives as a Delivery.Message — it comes back
             // as an Echo, which by design carries nothing — so the only place it
             // can be recorded is here, where we still hold the plaintext.
@@ -1495,11 +1851,21 @@ class CordnGroupManager(
     ) {
         val gids = gidList()
         if (gids.isEmpty()) return
+        // A coordinator slow to list its tools must not hold the stream back: open without
+        // live signals and ask again on the next stream (an unanswered read is not remembered).
+        val live = withTimeoutOrNull(LIVE_TOOLS_WAIT_MS) { liveSignalsSupported() } ?: false
+        // Each group's live keys, so a frame can be opened without waiting for its lock.
+        if (live) gids.forEach { gid -> withGroup(gid) { } }
+        streamGids = gids.toSet()
         try {
             call {
-                sync.subscribe(gids, timeoutMs, guard = { gid, deliver -> withGroup(gid) { deliver() } }) { gid, ingestion -> ingest(gid, ingestion, onDelivery) }
+                sync.subscribe(gids, timeoutMs, guard = { gid, deliver -> withGroup(gid) { deliver() } }, includeLive = live, onLive = ::hearLive) { gid, ingestion ->
+                    ingest(gid, ingestion, onDelivery)
+                    streamDeliveredAt = clock()
+                }
             }
         } finally {
+            streamGids = emptySet()
             // finally, not after: a subscription normally ends by timing out or
             // being cancelled, and those are the cases with progress to keep.
             //
@@ -1541,6 +1907,15 @@ class CordnGroupManager(
 
             is Ingestion.Process -> {
                 slot.dirty = true
+                // A post of ours whose answer was lost, back on the stream: ours, and never
+                // something this device could open (its ratchet step is spent).
+                val own = expectedOwn[gid]?.remove(ingestion.sealedBase64)
+                if (own != null) {
+                    val delivered = CordnDeliveredMessage(own, ingestion.cursor, keysOf(slot).media, ingestion.at)
+                    slot.pendingMessages.addLast(delivered)
+                    landedOwn.getOrPut(gid) { mutableMapOf() }[own.id] = delivered
+                    return emit(Delivery.Echo(gid, ingestion.cursor))
+                }
                 ingestPayload(gid, slot, ingestion.cursor, ingestion.sealedBase64, ingestion.at, emit)
             }
         }
@@ -1595,8 +1970,7 @@ class CordnGroupManager(
             PendingEpochOperation.Status.CONFIRMED -> {
                 if (slot.group.hasPendingCommit && applyOwnCommit(gid, slot, sealed)) {
                     inbox.noteCurrentEpochReadable()
-                    afterEpochChange(gid, slot, ingestion.cursor, emit)
-                    emit(Delivery.EpochAdvanced(gid, ingestion.cursor, slot.group.epoch))
+                    epochAdvanced(gid, slot, ingestion.cursor, accountPubKey, emit)
                 } else {
                     emit(Delivery.Echo(gid, ingestion.cursor))
                 }
@@ -1648,8 +2022,25 @@ class CordnGroupManager(
         inbox.update(op.copy(status = PendingEpochOperation.Status.CONFIRMED, landedAt = cursor))
         inbox.noteCurrentEpochReadable()
         if (inFlight[op.sealedBase64] != null) inFlight[op.sealedBase64] = CommitOutcome.APPLIED
+        epochAdvanced(gid, slot, cursor, accountPubKey, emit)
+    }
+
+    /**
+     * The group moved to a new epoch at [cursor], by [committer]'s Commit: reported first, then
+     * what the move settles ([afterEpochChange]). A listener that refreshes on the first delivery
+     * of a Commit sees the advance, and who made it, before any "change lost" it caused.
+     */
+    private fun epochAdvanced(
+        gid: String,
+        slot: Slot,
+        cursor: Long,
+        committer: HexKey?,
+        emit: (Delivery) -> Unit,
+    ) {
+        // Derived before the listener runs, so [mediaKeyFor] reads the new epoch's key.
+        keysOf(slot)
+        emit(Delivery.EpochAdvanced(gid, cursor, slot.group.epoch, committer))
         afterEpochChange(gid, slot, cursor, emit)
-        emit(Delivery.EpochAdvanced(gid, cursor, slot.group.epoch))
     }
 
     /**
@@ -1688,6 +2079,18 @@ class CordnGroupManager(
             else -> {
                 group.decrypt(opened).contentType == ContentType.COMMIT
             }
+        }
+
+    /** The member a public-framed handshake [opened] came from, at [slot]'s current epoch. */
+    private fun committerOf(
+        opened: ByteArray,
+        slot: Slot,
+    ): HexKey? =
+        try {
+            val sender = PublicMessage.decodeTls(TlsReader(MlsMessage.decodeTls(TlsReader(opened)).payload)).sender
+            if (sender.senderType == SenderType.MEMBER) identitiesOf(slot)[sender.leafIndex] else null
+        } catch (e: Exception) {
+            null
         }
 
     /** Whether [opened] is a handshake (a Commit or a proposal) rather than an application message. */
@@ -1735,16 +2138,20 @@ class CordnGroupManager(
                 // Public-framed handshake: what this engine emits, and what
                 // Marmot uses throughout.
                 WireFormat.PUBLIC_MESSAGE -> {
+                    // The sender leaf indexes the tree the Commit was sent from, so it is read
+                    // against this epoch's members, before the Commit changes them.
+                    val committer = committerOf(opened, slot)
                     group.processFramedCommit(opened)
                     // Read and applied at our epoch: proof that this device is on the group's line.
                     inbox.noteCurrentEpochReadable()
-                    afterEpochChange(gid, slot, cursor, emit)
-                    emit(Delivery.EpochAdvanced(gid, cursor, group.epoch))
+                    epochAdvanced(gid, slot, cursor, committer, emit)
                 }
 
                 // Private-framed: what cordn's reference client emits, for both
                 // application messages and handshake traffic.
                 else -> {
+                    // This epoch's members, before decrypt() applies a Commit and changes them.
+                    val identitiesBefore = identitiesOf(slot)
                     val decrypted = group.decrypt(opened)
                     inbox.noteCurrentEpochReadable()
                     when (decrypted.contentType) {
@@ -1753,15 +2160,22 @@ class CordnGroupManager(
                             // whatever the AAD claims. A leaf that read at this epoch is a member.
                             val received = CordnApplicationMessage.open(decrypted, identitiesOf(slot)[decrypted.senderLeafIndex])
                             // The key that sealed its attachments is the epoch's it was read at.
-                            val delivered = CordnDeliveredMessage(received.envelope, cursor, keys.media, receivedAt)
-                            slot.pendingMessages.addLast(delivered)
-                            emit(Delivery.Message(gid, cursor, received, keys.media, receivedAt))
+                            // A live kind never travels as a stored message: read past it (live-signals.md §4).
+                            if (!CordnLiveKinds.isLive(received.envelope.kind)) {
+                                val delivered = CordnDeliveredMessage(received.envelope, cursor, keys.media, receivedAt)
+                                slot.pendingMessages.addLast(delivered)
+                                emit(Delivery.Message(gid, cursor, received, keys.media, receivedAt))
+                            }
                         }
 
                         // decrypt() applies a Commit, so the epoch has moved already.
                         else -> {
-                            if (group.epoch != epoch) afterEpochChange(gid, slot, cursor, emit)
-                            emit(Delivery.EpochAdvanced(gid, cursor, group.epoch))
+                            val committer = identitiesBefore[decrypted.senderLeafIndex]
+                            if (group.epoch != epoch) {
+                                epochAdvanced(gid, slot, cursor, committer, emit)
+                            } else {
+                                emit(Delivery.EpochAdvanced(gid, cursor, group.epoch, committer))
+                            }
                         }
                     }
                 }
@@ -1837,6 +2251,7 @@ class CordnGroupManager(
             if (identitiesOf(slot)[received.senderLeafIndex] != received.sender) {
                 return emit(Delivery.Undecryptable(gid, cursor, "sealed at former epoch $epoch by a sender no longer in the group"))
             }
+            if (CordnLiveKinds.isLive(received.envelope.kind)) return
             val mediaKey = keys.formerMedia.getOrPut(epoch) { CordnMediaEncryption.mediaKeyAt(group, epoch) }
             slot.pendingMessages.addLast(CordnDeliveredMessage(received.envelope, cursor, mediaKey, receivedAt))
             emit(Delivery.Message(gid, cursor, received, mediaKey, receivedAt))
@@ -1939,7 +2354,11 @@ class CordnGroupManager(
     ): T =
         lockOf(gid).withLock {
             if (closed) throw CordnGroupException("this manager was closed; use the coordinator's current session")
-            block()
+            try {
+                block()
+            } finally {
+                refreshLiveKeys(gid)
+            }
         }
 
     private fun lockOf(gid: String): Mutex = groupLocks.getOrPut(gid) { Mutex() }
@@ -2072,6 +2491,26 @@ class CordnGroupManager(
     companion object {
         private const val TAG = "CordnGroupManager"
 
+        /**
+         * How long after its stream last delivered a group counts as current, so a send may skip
+         * its catch-up. Short on purpose (Staircase's `liveWindow` is 5 s): an open but quiet
+         * stream is no evidence that nothing is pending for us.
+         */
+        const val LIVE_WINDOW_SECONDS = 5L
+
+        /** How long a stream waits to learn whether the coordinator has live signals before it opens without them. */
+        const val LIVE_TOOLS_WAIT_MS = 2_000L
+
+        /** How long a send waits for its catch-up before it gives up and sends nothing (Staircase's `SEND_CATCH_UP`). */
+        const val SEND_CATCH_UP_MS = 10_000L
+
+        /**
+         * Payloads in a row this device could not open before a send holds. Two, as Staircase's
+         * `STALE_SEND_RUN`: one is usually a sender a step behind, two say it is us. A Commit
+         * holds from the first ([prepareToCommit]).
+         */
+        const val SEND_BEHIND_RUN = 2
+
         /** `spec/02.md` §6: a cordn chat message is a NIP-C7 kind 9. */
         const val CHAT_KIND = 9
 
@@ -2133,6 +2572,14 @@ class CordnGroupManager(
     }
 }
 
+/** A message [CordnGroupManager.send] has sealed and is about to post: what a queue records first. */
+class CordnSealedSend(
+    val gid: String,
+    val envelope: CordnEnvelope,
+    /** The bytes that travel, by which the post is recognised on the stream if its answer is lost. */
+    val sealedBase64: String,
+)
+
 /**
  * Something went wrong that is this manager's to explain, not MLS's.
  *
@@ -2181,6 +2628,19 @@ class CordnGroupException(
          * that.
          */
         COMMIT_UNCONFIRMED,
+
+        /**
+         * A send could not read the group to its end first (the coordinator failed or did not
+         * answer in time), so nothing was sealed or sent: sealing at an epoch the others may
+         * have left loses the message for whoever joined since. Retryable.
+         */
+        CATCH_UP_FAILED,
+
+        /**
+         * A message carrying an attachment was to go at the epoch its file was encrypted for, and
+         * the group has moved past it: nothing was sent. The file has to be encrypted again.
+         */
+        EPOCH_MOVED,
 
         /** Anything with no better wording than the message itself. */
         OTHER,

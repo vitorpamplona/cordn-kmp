@@ -112,6 +112,17 @@ data class PublishedKeyPackage(
     val at: Long,
 )
 
+/**
+ * A live frame on a `msg_sub_many` stream opened with `include_live` (cordn's draft
+ * `live-signals.md` §2): `{"live":true,"gid":…,"msg_64":…,"at":…}`. No cursor: it is handed to
+ * whoever is listening now and forgotten, and says nothing about whether a stream is current.
+ */
+data class LiveFrame(
+    val gid: String,
+    val sealedBase64: String,
+    val at: Long,
+)
+
 /** Result of posting a message. */
 data class PostedMessage(
     val gid: String,
