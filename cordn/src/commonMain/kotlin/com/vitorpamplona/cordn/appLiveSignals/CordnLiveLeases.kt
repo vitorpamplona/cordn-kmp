@@ -121,8 +121,12 @@ class CordnLiveLeases(
     /** One presence post at a time, [presenceSpacingMs] apart. */
     private val presencePacer = Mutex()
 
-    /** The chats whose presence the screens hold, said or not (off, or closed). */
-    private val presenceWanted = mutableSetOf<String>()
+    /**
+     * The chats whose presence the screens hold, said or not (off, or closed). Only the command
+     * loop replaces it, and never changes a set in place: [presenceHeld] reads it from any thread.
+     */
+    @kotlin.concurrent.Volatile
+    private var presenceWanted = emptySet<String>()
 
     // ---- the budget ----
     private var tokens = BURST.toDouble()
@@ -165,7 +169,7 @@ class CordnLiveLeases(
         commands.trySend {
             showOnline = enabled
             if (enabled) {
-                presenceWanted.toList().forEach { startPresence(it) }
+                presenceWanted.forEach { startPresence(it) }
             } else {
                 presence.keys.toList().forEach { close(presence.remove(it), CordnLiveState.Presence(false)) }
             }
@@ -182,7 +186,7 @@ class CordnLiveLeases(
             if (foreground == inFront) return@trySend
             foreground = inFront
             if (inFront) {
-                presenceWanted.toList().forEach { startPresence(it) }
+                presenceWanted.forEach { startPresence(it) }
             } else {
                 typing.keys.toList().forEach { close(typing.remove(it), CordnLiveState.Typing(false)) }
                 presence.keys.toList().forEach { close(presence.remove(it), CordnLiveState.Presence(false)) }
@@ -193,8 +197,8 @@ class CordnLiveLeases(
     /** Whether these leases take the app to be in front ([setForeground]); applied in order with the other commands. */
     fun isForeground(): Boolean = foreground
 
-    /** The chats whose presence is held, for a replacement to take over ([close]). */
-    fun presenceHeld(): Set<String> = presenceWanted.toSet()
+    /** The chats whose presence is held, for a replacement to take over ([close]). Safe from any thread. */
+    fun presenceHeld(): Set<String> = presenceWanted
 
     /**
      * Gives every lease back, saying its closing state, and sends nothing after: the manager this

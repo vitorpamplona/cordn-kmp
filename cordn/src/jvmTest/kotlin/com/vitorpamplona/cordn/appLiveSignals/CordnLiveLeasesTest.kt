@@ -20,10 +20,17 @@
  */
 package com.vitorpamplona.cordn.appLiveSignals
 
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 import kotlin.test.Test
 import kotlin.test.assertEquals
 
@@ -254,5 +261,24 @@ class CordnLiveLeasesTest {
             advanceTimeBy(CordnLiveLeases.PRESENCE_RENEW_MS)
             runCurrent()
             assertEquals(listOf(30_000L, 30_300L, 30_600L, 30_900L, 31_200L), at.drop(5))
+        }
+
+    @Test
+    fun `the presence held can be read while chats are taken and given back`() =
+        runBlocking {
+            val scope = CoroutineScope(Dispatchers.Default + Job())
+            try {
+                val leases = CordnLiveLeases(scope) { _, _ -> true }
+                val last = "last"
+                repeat(2_000) { leases.holdPresence("g$it") }
+                repeat(2_000) { leases.releasePresence("g$it") }
+                leases.holdPresence(last)
+                // Real threads: the commands above are applied while this one reads.
+                withTimeout(30_000) {
+                    while (leases.presenceHeld() != setOf(last)) yield()
+                }
+            } finally {
+                scope.cancel()
+            }
         }
 }
